@@ -1,0 +1,56 @@
+# =============================================================================
+#  镜 (Jing) AI Chat — systemd 服务文件
+#  适用场景: 裸机部署（不使用 Docker 时）
+#  安装步骤:
+#    1. sudo cp jing-backend.service /etc/systemd/system/
+#    2. sudo systemctl daemon-reload
+#    3. sudo systemctl enable --now jing-backend
+#    4. sudo systemctl status jing-backend
+# =============================================================================
+[Unit]
+Description=镜 AI Chat Backend (FastAPI + Uvicorn)
+After=network.target postgresql.service redis.service
+Wants=postgresql.service redis.service
+
+[Service]
+Type=simple
+User=www-data
+Group=www-data
+WorkingDirectory=/opt/ai-chat-backend
+
+# 启动命令
+ExecStart=/opt/ai-chat-backend/venv/bin/uvicorn app.main:app \
+    --host 0.0.0.0 \
+    --port 8000 \
+    --proxy-headers \
+    --timeout-keep-alive 120 \
+    --timeout-graceful-shutdown 30 \
+    --workers 4 \
+    --log-level info
+
+# 环境变量
+EnvironmentFile=/opt/ai-chat-backend/.env
+Environment="PATH=/opt/ai-chat-backend/venv/bin:/usr/local/bin:/usr/bin:/bin"
+
+# 重启策略
+Restart=always
+RestartSec=5
+
+# 安全加固
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/opt/ai-chat-backend/logs /opt/ai-chat-backend/static /opt/ai-chat-backend/uploads
+ReadOnlyPaths=/opt/ai-chat-backend/app /opt/ai-chat-backend/.env
+
+# 日志
+StandardOutput=append:/opt/ai-chat-backend/logs/stdout.log
+StandardError=append:/opt/ai-chat-backend/logs/stderr.log
+
+# 资源限制
+LimitNOFILE=65536
+MemoryMax=2G
+
+[Install]
+WantedBy=multi-user.target

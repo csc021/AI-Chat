@@ -1,0 +1,54 @@
+# 环境变量（通过 docker-compose env_file 注入）
+.env
+.env.example
+
+# IDE
+.idea/
+.vscode/
+*.iml
+
+# Python 字节码
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.egg-info/
+
+# Git
+.git/
+.gitignore
+.gitattributes
+
+# 虚拟环境
+venv/
+.venv/
+env/
+
+# 运行时数据（通过 volume 挂载）
+logs/
+uploads/
+static/avatars/*
+static/chat-images/*
+!static/avatars/.gitkeep
+!static/chat-images/.gitkeep
+
+# 客户端 APK（不属于后端镜像）
+static/*.apk
+
+# 部署辅助文件（不需要打进镜像）
+docker-compose.yml
+docker-compose.override.yml
+deploy.sh
+jing-backend.service
+nginx.conf
+README.md
+
+# 测试/文档
+tests/
+docs/
+*.md
+!requirements.txt
+
+# OS
+.DS_Store
+Thumbs.db

@@ -1,0 +1,39 @@
+# 环境变量（含密钥，严禁提交）
+.env
+
+# IDE
+.idea/
+.vscode/
+*.iml
+
+# Python 字节码
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# 虚拟环境
+venv/
+.venv/
+env/
+
+# 运行时数据
+logs/
+uploads/
+*.log
+
+# 静态文件（运行时生成）
+static/avatars/*
+static/chat-images/*
+!static/avatars/.gitkeep
+!static/chat-images/.gitkeep
+
+# 客户端 APK（大文件，应托管在 CDN/下载服务器）
+static/*.apk
+
+# Docker
+docker-compose.override.yml
+
+# OS
+.DS_Store
+Thumbs.db
