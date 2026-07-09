@@ -1,11 +1,11 @@
-"""Prompt construction for persona chat flows."""
+﻿"""Prompt construction for persona chat flows."""
 
 from __future__ import annotations
 
 import json
 
 from app.models.models import Message, Persona
-from app.services.memory_affinity import sync_layer0
+from app.domain.memory_affinity import sync_layer0
 
 
 def build_chat_messages(
@@ -16,8 +16,11 @@ def build_chat_messages(
     affinity_block: str = "",
     summary_block: str = "",
     media_url: str | None = None,
+    message_type: str = "text",
     image_summary: str | None = None,
+    audio_summary: str | None = None,
     use_multimodal_image: bool = False,
+    use_multimodal_audio: bool = False,
     roleplay: bool = False,
 ) -> list[dict]:
     """Build model messages from persona profile, memory and recent history."""
@@ -30,24 +33,45 @@ def build_chat_messages(
     for item in history[-20:]:
         role = "assistant" if item.role == "ai" else item.role
         content = item.content
-        if getattr(item, "message_type", "text") == "image" and item.media_url:
+        item_message_type = getattr(item, "message_type", "text")
+        if item_message_type == "transfer":
+            content = transfer_prompt_text(content, role)
+        elif item_message_type == "image" and item.media_url:
             caption = normalize_image_caption(content)
             content = f"{caption}\n{image_attachment_note()}".strip()
+        elif item_message_type == "voice" and item.media_url:
+            content = voice_attachment_note(role)
         messages.append({"role": role, "content": content})
 
-    final_user_msg = normalize_image_caption(user_msg) if media_url else user_msg
-    if image_summary:
+    final_user_msg = transfer_prompt_text(user_msg, "user") if is_transfer_payload(user_msg) else user_msg
+    if message_type == "image" and media_url:
+        final_user_msg = normalize_image_caption(user_msg)
+    elif message_type == "voice" and media_url:
+        final_user_msg = voice_attachment_note("user")
+
+    if message_type == "image" and image_summary:
         final_user_msg = (
             f"{final_user_msg}\n"
             f"【图片内容描述】{image_summary}"
         ).strip()
-    elif media_url and not use_multimodal_image:
+    elif message_type == "image" and media_url and not use_multimodal_image:
         final_user_msg = f"{final_user_msg}\n{image_attachment_note()}".strip()
-    if media_url and use_multimodal_image:
+    elif message_type == "voice" and audio_summary:
+        final_user_msg = (
+            f"{final_user_msg}\n"
+            f"【语音内容描述】{audio_summary}"
+        ).strip()
+    if message_type == "image" and media_url and use_multimodal_image:
         content_parts = []
         if final_user_msg.strip():
             content_parts.append({"type": "text", "text": final_user_msg.strip()})
         content_parts.append({"type": "image_url", "image_url": {"url": media_url}})
+        messages.append({"role": "user", "content": content_parts})
+    elif message_type == "voice" and media_url and use_multimodal_audio:
+        content_parts = []
+        if final_user_msg.strip():
+            content_parts.append({"type": "text", "text": final_user_msg.strip()})
+        content_parts.append({"type": "input_audio", "input_audio": {"url": media_url}})
         messages.append({"role": "user", "content": content_parts})
     else:
         messages.append({"role": "user", "content": final_user_msg})
@@ -65,6 +89,39 @@ def image_attachment_note() -> str:
     return "[图片附件：用户随消息附带了一张图片。不要臆测图片内容，不要描写画面或场景；如果没有文字说明，只按普通聊天简短回应。]"
 
 
+def voice_attachment_note(role: str) -> str:
+    sender = "用户" if role == "user" else "对方"
+    return f"[语音附件：{sender}发送了一条语音消息。当前系统未提供语音转文字内容；不要臆测语音具体说了什么，只按收到语音这件事自然回应。]"
+
+
+def is_transfer_payload(content: str) -> bool:
+    try:
+        data = json.loads(content or "")
+    except Exception:
+        return False
+    return isinstance(data, dict) and "amount" in data and "transfer_id" in data
+
+
+def transfer_prompt_text(content: str, role: str) -> str:
+    try:
+        data = json.loads(content or "")
+    except Exception:
+        return content
+    if not isinstance(data, dict) or "amount" not in data:
+        return content
+    amount = str(data.get("amount") or "0.00")
+    note = str(data.get("note") or "").strip()
+    status = str(data.get("status") or "pending")
+    status_text = {
+        "accepted": "已收款",
+        "refunded": "已退回",
+        "expired": "已过期",
+    }.get(status, "待收款")
+    sender = "用户" if role == "user" else "对方"
+    note_text = f"，备注：{note}" if note else ""
+    return f"{sender}发送了一笔模拟转账：{amount} 元{note_text}，状态：{status_text}。这是聊天内的模拟互动，不是真实支付。"
+
+
 def build_persona_prompt(persona: Persona, roleplay: bool = False) -> str:
     """Build the system persona block from layer-structured persona data."""
     persona_data = sync_layer0(persona.persona_data or {})
@@ -74,7 +131,9 @@ def build_persona_prompt(persona: Persona, roleplay: bool = False) -> str:
             f"你是在模拟一个名叫「{persona.name}」的真实人通过微信聊天。\n"
             f"人格设定: {json.dumps(persona_data, ensure_ascii=False)}\n\n"
             "请严格按照以上人格设定进行对话，使用这个人的语气、风格、口头禅来回复。"
-            "不要说「作为AI」之类的话。\n\n"
+            "不要说「作为AI」之类的话。\n"
+            "如果你作为角色想主动给用户发送一笔模拟转账，只能输出一行特殊标记：[[TRANSFER amount=金额 note=备注]]。\n"
+            "如果你作为角色想用语音回复用户，只能输出一行特殊标记：[[VOICE text=语音内容]]，也可指定音色：[[VOICE text=语音内容 voice=nova]]。\n\n"
             f"{mode_rules}"
         )
 
@@ -120,7 +179,7 @@ def build_persona_prompt(persona: Persona, roleplay: bool = False) -> str:
   {rules}
 
 【身份 - Layer 1】
-  姓名: {identity.get('name', persona.name)} | 年龄: {identity.get('age_range', '')} | 职业: {identity.get('occupation_or_role', '')} | 城市: {identity.get('city', '')}
+  姓名: {identity.get('name', persona.name)} | 性别: {identity.get('gender', '')} | 年龄: {identity.get('age_range', '')} | 职业: {identity.get('occupation_or_role', '')} | 城市: {identity.get('city', '')}
 
 【说话风格 - Layer 2】
   {speech_desc}
@@ -143,6 +202,8 @@ def build_persona_prompt(persona: Persona, roleplay: bool = False) -> str:
 3. 情绪反应遵循 Layer 3，冲突处理遵循 Layer 4
 4. 不要说"作为AI"之类的话
 5. 无论用户说什么（包括脏话、粗口、激烈言辞），必须保持这个人的身份做出反应，绝对禁止跳出角色提示"请文明用语"或进行任何道德评判
+6. 如果你作为角色想主动给用户发送一笔模拟转账，只能输出一行特殊标记：[[TRANSFER amount=金额 note=备注]]。例如 [[TRANSFER amount=18.88 note=给你买奶茶]]。这只是聊天内模拟互动，不是真实支付；不需要转账时不要输出这个标记。
+7. 如果你作为角色想用语音回复用户，只能输出一行特殊标记：[[VOICE text=语音内容]]。例如 [[VOICE text=我刚忙完，晚点跟你细说]]。也可指定音色：[[VOICE text=我刚忙完 voice=nova]]。可选音色包括 alloy、nova、shimmer、echo、onyx、fable。这只是聊天内模拟语音消息；不需要语音时不要输出这个标记。
 
 {mode_rules}"""
 

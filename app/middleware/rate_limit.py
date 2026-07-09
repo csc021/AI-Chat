@@ -1,4 +1,4 @@
-"""Redis-backed fixed-window rate limiting."""
+﻿"""Redis-backed fixed-window rate limiting."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from app.config import (
     RATE_LIMIT_GLOBAL_PER_MINUTE,
     RATE_LIMIT_USER_PER_MINUTE,
 )
-from app.services.redis_client import redis_client
+from app.infra.redis_client import redis_client
 from app.utils.auth import decode_token
 
 

@@ -1,4 +1,4 @@
-"""LLM provider gateway with normalized errors, timeouts and fallback."""
+﻿"""LLM provider gateway with normalized errors, timeouts and fallback."""
 
 from __future__ import annotations
 
@@ -9,7 +9,8 @@ from typing import Any
 
 from openai import APIConnectionError, APIStatusError, APITimeoutError, AuthenticationError, OpenAI, RateLimitError
 
-from app.services.llm import DEFAULT_PROVIDER, PROVIDERS
+from app.managers.api_pool_manager import api_pool_manager
+from app.llm.providers import DEFAULT_PROVIDER, PROVIDERS
 
 VISION_MODEL_MARKERS = (
     "gpt-4o",
@@ -19,6 +20,13 @@ VISION_MODEL_MARKERS = (
     "qwen-vl",
     "qwen2.5-vl",
     "claude-3",
+    "omni",
+)
+AUDIO_MODEL_MARKERS = (
+    "gpt-4o",
+    "gpt-4.1",
+    "audio",
+    "realtime",
     "omni",
 )
 
@@ -38,11 +46,11 @@ class LLMGatewayError(Exception):
 
 class LLMGateway:
     _vision_support_cache: dict[str, bool] = {}
+    _audio_support_cache: dict[str, bool] = {}
 
     def __init__(self, timeout_seconds: float | None = None, fallback_provider: str | None = None) -> None:
         self.timeout_seconds = timeout_seconds or float(os.getenv("LLM_TIMEOUT_SECONDS", "45"))
         self.fallback_provider = fallback_provider or os.getenv("LLM_FALLBACK_PROVIDER") or None
-        self._clients: dict[str, OpenAI] = {}
 
     def resolve_provider(
         self,
@@ -107,9 +115,31 @@ class LLMGateway:
             raise self._normalize_error(exc, provider) from exc
 
     def supports_vision(self, provider: str, model: str) -> bool:
+        return self.supports_multimodal(provider, model, "vision")
+
+    def supports_audio(self, provider: str, model: str) -> bool:
+        return self.supports_multimodal(provider, model, "audio")
+
+    def supports_multimodal(self, provider: str, model: str, modality: str) -> bool:
         key = f"{provider}:{model}".lower()
+        if modality == "audio":
+            if key not in self._audio_support_cache:
+                self._audio_support_cache[key] = self._infer_multimodal_support(
+                    provider,
+                    model,
+                    allow_env="LLM_AUDIO_MODELS",
+                    deny_env="LLM_TEXT_ONLY_MODELS",
+                    markers=AUDIO_MODEL_MARKERS,
+                )
+            return self._audio_support_cache[key]
         if key not in self._vision_support_cache:
-            self._vision_support_cache[key] = self._infer_vision_support(provider, model)
+            self._vision_support_cache[key] = self._infer_multimodal_support(
+                provider,
+                model,
+                allow_env="LLM_VISION_MODELS",
+                deny_env="LLM_TEXT_ONLY_MODELS",
+                markers=VISION_MODEL_MARKERS,
+            )
         return self._vision_support_cache[key]
 
     def describe_image(self, image_url: str, user_text: str = "") -> str:
@@ -135,6 +165,14 @@ class LLMGateway:
         ]
         description, _ = self.chat(messages, provider=provider, client=client, model=model)
         return description.strip()
+
+    def describe_audio(self, audio_url: str, user_text: str = "") -> str:
+        if not audio_url:
+            return ""
+        note = "用户发送了一条语音消息。"
+        if user_text.strip() and user_text.strip() != "__VOICE_ATTACHMENT__":
+            note += f"随语音附带的文字：{user_text.strip()}"
+        return note
 
     def _describe_image_with_zhipu(self, image_url: str, user_text: str = "") -> str:
         try:
@@ -210,29 +248,40 @@ class LLMGateway:
             return {"provider": provider, "status": err.code, "latency_ms": int((perf_counter() - started) * 1000)}
 
     def _client(self, provider: str) -> OpenAI:
-        if provider not in self._clients:
-            cfg = PROVIDERS[provider]
-            self._clients[provider] = OpenAI(
-                api_key=cfg["api_key"],
-                base_url=cfg["base_url"],
-                timeout=self.timeout_seconds,
-            )
-        return self._clients[provider]
+        cfg = PROVIDERS[provider]
+        api_pool_manager.timeout_seconds = self.timeout_seconds
+        return api_pool_manager.client_for(provider, cfg)
 
     def _can_fallback(self, provider: str) -> bool:
         return bool(self.fallback_provider and self.fallback_provider != provider and self.fallback_provider in PROVIDERS)
 
     @staticmethod
     def _infer_vision_support(provider: str, model: str) -> bool:
+        return LLMGateway._infer_multimodal_support(
+            provider,
+            model,
+            allow_env="LLM_VISION_MODELS",
+            deny_env="LLM_TEXT_ONLY_MODELS",
+            markers=VISION_MODEL_MARKERS,
+        )
+
+    @staticmethod
+    def _infer_multimodal_support(
+        provider: str,
+        model: str,
+        allow_env: str,
+        deny_env: str,
+        markers: tuple[str, ...],
+    ) -> bool:
         provider_model = f"{provider}:{model}".lower()
         model_name = (model or "").lower()
-        vision_models = _split_env_list("LLM_VISION_MODELS")
-        text_only_models = _split_env_list("LLM_TEXT_ONLY_MODELS")
-        if provider_model in vision_models or model_name in vision_models:
+        allowed_models = _split_env_list(allow_env)
+        denied_models = _split_env_list(deny_env)
+        if provider_model in allowed_models or model_name in allowed_models:
             return True
-        if provider_model in text_only_models or model_name in text_only_models:
+        if provider_model in denied_models or model_name in denied_models:
             return False
-        return any(marker in model_name for marker in VISION_MODEL_MARKERS)
+        return any(marker in model_name for marker in markers)
 
     @staticmethod
     def _normalize_error(exc: Exception, provider: str | None = None) -> LLMGatewayError:

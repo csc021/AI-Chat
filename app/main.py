@@ -1,4 +1,4 @@
-# AI 人格聊天 App — 后端
+﻿# AI 人格聊天 App — 后端
 #
 # 启动: uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 
@@ -17,9 +17,10 @@ from app.database import engine, Base
 from app.logging_utils import configure_logging, new_request_id, set_request_id
 from app.middleware.rate_limit import RateLimitMiddleware
 from app.routers import auth, chat, favorites, legal, media, memory, messages, persona, system, update, user, ws
-from app.services.connection_manager import manager as ws_manager
-from app.services.llm import list_providers, DEFAULT_PROVIDER
-from app.services.redis_client import redis_client
+from app.managers.connection_manager import manager as ws_manager
+from app.managers.worker_manager import llm_worker_manager
+from app.llm.providers import list_providers, DEFAULT_PROVIDER
+from app.infra.redis_client import redis_client
 
 configure_logging()
 logger = logging.getLogger("app.http")
@@ -29,6 +30,7 @@ STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 STATIC_DIR.mkdir(parents=True, exist_ok=True)
 (STATIC_DIR / "avatars").mkdir(parents=True, exist_ok=True)
 (STATIC_DIR / "chat-images").mkdir(parents=True, exist_ok=True)
+(STATIC_DIR / "chat-audio").mkdir(parents=True, exist_ok=True)
 
 
 def _run_db_migrations() -> None:
@@ -126,11 +128,13 @@ async def lifespan(app: FastAPI):
     """启动时执行数据库迁移并启动后台任务扫描器"""
     _run_db_migrations()
     _ensure_runtime_schema()
-    from app.services.scheduled_tasks import scanner
+    from app.managers.task_scanner import scanner
     scanner.start()
+    llm_worker_manager.start()
     try:
         yield
     finally:
+        llm_worker_manager.stop()
         scanner.stop()
 
 
@@ -242,6 +246,7 @@ def health():
         "status": "ok",
         "redis": "ok" if redis_client.ping() else "unavailable",
         "websocket": ws_manager.get_active_connections(),
+        "llm_workers": llm_worker_manager.status(),
     }
 
 

@@ -22,6 +22,9 @@ _TIME_PATTERN = re.compile(r"(\d{1,4})\s*(秒|分钟|分|小时|天)(后|之后|
 _REMINDER_PATTERN = re.compile(r"(提醒我|叫我|喊我|告诉我|发消息|给我发|通知我)")
 _NAME_PATTERN = re.compile(r"(?:我叫|叫我|以后叫我|我的名字是|我的昵称是)\s*([\u4e00-\u9fa5A-Za-z0-9_\-]{1,20})")
 _PREFERENCE_PATTERN = re.compile(r"(我喜欢|我讨厌|我不喜欢|我爱吃|我不爱吃|我想要|我希望)([^。！？!\n]{1,60})")
+_EMOJI_PATTERN = re.compile(r"[\U0001f300-\U0001faff]")
+_ENGLISH_ABBR_PATTERN = re.compile(r"\b(?:ok|okay|lol|hh|xswl|nb|emo|cpu|ddl|bug|app|api)\b", re.IGNORECASE)
+_STYLE_MEMORY_TITLE = "用户表达风格画像"
 
 
 def is_preset_persona(persona: Persona) -> bool:
@@ -109,18 +112,32 @@ def memory_context(db: Session, user_id: int, persona_id: int) -> str:
     )
     if not events:
         return ""
-    lines = []
+    style_lines = []
+    memory_lines = []
     for e in events:
         when = f"（时间：{e.event_time.isoformat()}）" if e.event_time else ""
         desc = f": {e.description}" if e.description else ""
-        lines.append(f"- [{e.event_type}] {e.title}{desc}{when}")
-    return "\n【长期记忆】\n" + "\n".join(lines)
+        line = f"- [{e.event_type}] {e.title}{desc}{when}"
+        if e.event_type == "user_style":
+            style_lines.append(line)
+        else:
+            memory_lines.append(line)
+    blocks = []
+    if style_lines:
+        blocks.append("【用户表达风格】\n" + "\n".join(style_lines))
+    if memory_lines:
+        blocks.append("【长期记忆】\n" + "\n".join(memory_lines))
+    return "\n" + "\n".join(blocks)
 
 
 def extract_memory_events(db: Session, user_id: int, persona_id: int, text: str) -> list[MemoryEvent]:
     created: list[MemoryEvent] = []
     persisted: list[MemoryEvent] = []
     now = datetime.now(timezone.utc)
+
+    style_event = upsert_user_style_memory(db, user_id, persona_id, text)
+    if style_event:
+        persisted.append(style_event)
 
     name_match = _NAME_PATTERN.search(text)
     if name_match:
@@ -189,6 +206,113 @@ def extract_memory_events(db: Session, user_id: int, persona_id: int, text: str)
         for item in persisted:
             db.refresh(item)
     return persisted
+
+
+def upsert_user_style_memory(db: Session, user_id: int, persona_id: int, text: str) -> MemoryEvent | None:
+    traits = infer_user_style_traits(text)
+    if not traits:
+        return None
+
+    item = (
+        db.query(MemoryEvent)
+        .filter(
+            MemoryEvent.user_id == user_id,
+            MemoryEvent.persona_id == persona_id,
+            MemoryEvent.event_type == "user_style",
+            MemoryEvent.title == _STYLE_MEMORY_TITLE,
+        )
+        .first()
+    )
+    existing_traits = parse_style_traits(item.description if item else "")
+    merged = merge_style_traits(existing_traits, traits)
+    description = (
+        "用于让角色贴近用户的沟通习惯，但不要机械复读用户。"
+        f"\n- " + "\n- ".join(merged)
+    )
+
+    if item:
+        if item.description == description:
+            return None
+        item.description = description
+        item.importance = max(item.importance or 0, 4)
+        item.ai_generated = True
+        item.confirmed = True
+    else:
+        item = MemoryEvent(
+            user_id=user_id,
+            persona_id=persona_id,
+            event_type="user_style",
+            title=_STYLE_MEMORY_TITLE,
+            description=description,
+            importance=4,
+            ai_generated=True,
+            confirmed=True,
+        )
+        db.add(item)
+    db.commit()
+    db.refresh(item)
+    return item
+
+
+def infer_user_style_traits(text: str) -> list[str]:
+    raw = (text or "").strip()
+    if not raw:
+        return []
+    compact = re.sub(r"\s+", "", raw)
+    traits: list[str] = []
+
+    if len(compact) <= 12:
+        traits.append("用户有时用很短的句子或词语表达，回复时可以更简短直接。")
+    elif len(raw) >= 80:
+        traits.append("用户会提供较完整的上下文和细节，回复时可以先抓重点再回应。")
+
+    if "\n" in raw or "，" in raw or "," in raw:
+        traits.append("用户会分段或用逗号连续表达多个信息点，回复时要按要点承接。")
+    if raw.count("？") + raw.count("?") >= 2:
+        traits.append("用户常用连续提问推进对话，回复时优先逐个回答问题。")
+    if raw.count("！") + raw.count("!") >= 2:
+        traits.append("用户表达情绪时会加强语气，回复可适度带情绪回应但不要夸张。")
+    if _EMOJI_PATTERN.search(raw):
+        traits.append("用户会使用 emoji 表达情绪，角色回复可自然少量使用 emoji。")
+    if _ENGLISH_ABBR_PATTERN.search(raw):
+        traits.append("用户会夹杂英文缩写、网络词或技术词，回复可以保留自然口语化表达。")
+    if re.search(r"(哈哈|hhh|hh|笑死|绷不住|绝了|牛|6|离谱|无语)", raw, re.IGNORECASE):
+        traits.append("用户语言偏网络口语，能接受轻松、带梗的回应。")
+    if re.search(r"(谢谢|麻烦|拜托|请|辛苦|可以吗|能不能)", raw):
+        traits.append("用户会用礼貌请求表达需求，回复要尊重请求并给出明确帮助。")
+    if re.search(r"(烦|累|崩溃|难受|焦虑|emo|不开心|受不了|压力)", raw, re.IGNORECASE):
+        traits.append("用户会直接表达负面情绪，回复要先承接情绪，再给建议。")
+    if re.search(r"(帮我|给我|我要|修改|增加|实现|修复|检查|阅读|总结)", raw):
+        traits.append("用户常以任务目标驱动表达，回复要直接给结论、进展和下一步。")
+    if re.search(r"(我经常|我平时|我习惯|我一般|每次|总是|老是)", raw):
+        traits.append("用户会描述自己的习惯或行为模式，角色可以在后续对话中记住这些倾向。")
+
+    return dedupe_texts(traits)
+
+
+def parse_style_traits(description: str | None) -> list[str]:
+    if not description:
+        return []
+    traits = []
+    for line in description.splitlines():
+        text = line.strip()
+        if text.startswith("- "):
+            traits.append(text[2:].strip())
+    return dedupe_texts(traits)
+
+
+def merge_style_traits(existing: list[str], new_traits: list[str], limit: int = 8) -> list[str]:
+    merged = dedupe_texts(existing + new_traits)
+    return merged[-limit:]
+
+
+def dedupe_texts(items: list[str]) -> list[str]:
+    result: list[str] = []
+    for item in items:
+        clean = item.strip()
+        if clean and clean not in result:
+            result.append(clean)
+    return result
 
 
 def parse_delay_seconds(text: str) -> int | None:

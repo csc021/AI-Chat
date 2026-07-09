@@ -1,4 +1,4 @@
-# AI 主动消息引擎
+﻿# AI 主动消息引擎
 #
 # 负责:
 #   1. 扫描到期约定提醒 → 生成提醒消息
@@ -12,8 +12,8 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy.orm import Session
 
 from app.models.models import MemoryEvent, Persona, ActiveMessage
-from app.services.content_filter import strip_invisible_text
-from app.services.llm import chat, PROVIDERS, DEFAULT_PROVIDER
+from app.domain.content_filter import strip_invisible_text
+from app.llm.providers import chat, PROVIDERS, DEFAULT_PROVIDER
 
 
 # ===== 恋人关系关键词 =====
@@ -263,6 +263,6 @@ def generate_active_messages(db: Session) -> dict:
 
 
 def _push_msg_ws(user_id: int, msg_id: int, persona_id: int, content: str, trigger_type: str) -> None:
-    from app.services.connection_manager import push_active_message_nowait
+    from app.managers.connection_manager import push_active_message_nowait
 
     push_active_message_nowait(user_id, msg_id, persona_id, content, trigger_type)

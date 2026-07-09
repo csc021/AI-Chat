@@ -6,6 +6,8 @@
 import os
 from openai import OpenAI
 
+from app.managers.api_pool_manager import api_pool_manager
+
 # ===== 模型提供商注册表 =====
 PROVIDERS = {
     "zhipu": {
@@ -22,19 +24,9 @@ PROVIDERS = {
 
 DEFAULT_PROVIDER = os.getenv("DEFAULT_LLM_PROVIDER", "zhipu")
 
-# 缓存已创建的客户端实例
-_client_cache: dict[str, OpenAI] = {}
-
-
 def _get_client(provider: str) -> OpenAI:
     """获取或创建 OpenAI 客户端（带缓存）"""
-    if provider not in _client_cache:
-        cfg = PROVIDERS[provider]
-        _client_cache[provider] = OpenAI(
-            api_key=cfg["api_key"],
-            base_url=cfg["base_url"],
-        )
-    return _client_cache[provider]
+    return api_pool_manager.client_for(provider, PROVIDERS[provider])
 
 
 def chat(

@@ -24,6 +24,21 @@ RATE_LIMIT_USER_PER_MINUTE = int(os.getenv("RATE_LIMIT_USER_PER_MINUTE", "30"))
 RATE_LIMIT_WS_CONNECT_PER_MINUTE = int(os.getenv("RATE_LIMIT_WS_CONNECT_PER_MINUTE", "10"))
 RATE_LIMIT_CHAT_PER_MINUTE = int(os.getenv("RATE_LIMIT_CHAT_PER_MINUTE", "50"))
 
+LLM_MAX_CONCURRENT_REQUESTS = int(os.getenv("LLM_MAX_CONCURRENT_REQUESTS", "4"))
+LLM_MAX_CONCURRENT_PER_USER = int(os.getenv("LLM_MAX_CONCURRENT_PER_USER", "1"))
+LLM_QUEUE_TIMEOUT_SECONDS = float(os.getenv("LLM_QUEUE_TIMEOUT_SECONDS", "3"))
+LLM_WORKER_COUNT = int(os.getenv("LLM_WORKER_COUNT", "5"))
+LLM_QUEUE_STREAM = os.getenv("LLM_QUEUE_STREAM", "llm:chat:stream")
+LLM_QUEUE_GROUP = os.getenv("LLM_QUEUE_GROUP", "llm-chat-workers")
+LLM_WORKER_BLOCK_MS = int(os.getenv("LLM_WORKER_BLOCK_MS", "5000"))
+
 IMAGE_API_KEY = os.getenv("IMAGE_API_KEY", "")
 IMAGE_BASE_URL = os.getenv("IMAGE_BASE_URL", "https://api.openai.com/v1")
 IMAGE_MODEL = os.getenv("IMAGE_MODEL", "")
+
+TTS_PROVIDER = os.getenv("TTS_PROVIDER", "openai")
+TTS_API_KEY = os.getenv("TTS_API_KEY", "")
+TTS_BASE_URL = os.getenv("TTS_BASE_URL", "https://api.openai.com/v1")
+TTS_MODEL = os.getenv("TTS_MODEL", "tts-1")
+TTS_DEFAULT_VOICE = os.getenv("TTS_DEFAULT_VOICE", "alloy")
+TTS_ENABLED = os.getenv("TTS_ENABLED", "false").lower() in {"1", "true", "yes"}

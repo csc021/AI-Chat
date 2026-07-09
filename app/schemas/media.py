@@ -16,6 +16,12 @@ class ImageUploadResponse(BaseModel):
     url: str
 
 
+class VoiceOptionResponse(BaseModel):
+    id: str
+    name: str
+    description: str = ""
+
+
 class UpdateCheckResponse(BaseModel):
     has_update: bool
     latest_version: str

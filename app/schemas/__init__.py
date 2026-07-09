@@ -13,10 +13,13 @@ from app.schemas.auth import (
 )
 from app.schemas.chat import (
     ChatRequest,
-    ChatResponse,
+    InputAssistRequest,
+    InputAssistResponse,
     MessageItem,
+    QueuedChatResponse,
     SessionBrief,
     SessionDetail,
+    TransferAcceptResponse,
 )
 from app.schemas.legal import (
     AgreementVersion,
@@ -32,6 +35,7 @@ from app.schemas.media import (
     ActiveMessageResponse,
     ImageUploadResponse,
     UpdateCheckResponse,
+    VoiceOptionResponse,
 )
 from app.schemas.memory import (
     MemoryEventCreate,
@@ -55,11 +59,12 @@ __all__ = [
     "RefreshTokenRequest", 
     "ForgotPasswordRequest", "ResetPasswordRequest", "ChangePasswordRequest",
     "UserUpdate",
-    "ChatRequest", "ChatResponse", "SessionBrief", "MessageItem", "SessionDetail",
+    "ChatRequest", "QueuedChatResponse", "SessionBrief", "MessageItem", "SessionDetail",
+    "TransferAcceptResponse", "InputAssistRequest", "InputAssistResponse",
     "PersonaCreate", "PersonaResponse", "SensitiveCheckResponse",
     "MemoryEventCreate", "MemoryEventUpdate", "MemoryEventResponse",
     "ProviderStatus", "ApiStatusResponse", "PingRequest", "ApiConfigRequest",
-    "ActiveMessageResponse", "ImageUploadResponse", "UpdateCheckResponse",
+    "ActiveMessageResponse", "ImageUploadResponse", "UpdateCheckResponse", "VoiceOptionResponse",
     "ComplaintRequest", "ComplaintResponse", "RechargeRequest",
     "BalanceResponse", "AgreementVersion", "FeedbackRequest",
     "FavoriteCreate", "FavoriteResponse",

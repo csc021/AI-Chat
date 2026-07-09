@@ -1,11 +1,8 @@
-"""WebSocket chat route."""
+﻿"""WebSocket chat route."""
 
 from __future__ import annotations
 
-import asyncio
 import logging
-import queue
-import threading
 import time
 from typing import Any
 
@@ -15,9 +12,11 @@ from sqlalchemy.orm import Session
 from app.config import RATE_LIMIT_CHAT_PER_MINUTE, RATE_LIMIT_WS_CONNECT_PER_MINUTE
 from app.database import SessionLocal
 from app.logging_utils import new_request_id, set_request_id
-from app.services.chat_service import ChatInput, ChatService, ChatServiceError, PreparedChat
-from app.services.connection_manager import manager
-from app.services.redis_client import redis_client
+from app.managers.connection_manager import manager
+from app.managers.queue_manager import chat_queue_manager
+from app.services.chat_service import ChatService
+from app.chat.types import ChatInput, ChatServiceError
+from app.infra.redis_client import redis_client
 from app.utils.auth import decode_token
 
 router = APIRouter(tags=["WebSocket"])
@@ -146,7 +145,7 @@ async def _handle_chat_message(
 
     service = ChatService(db, user_id)
     try:
-        prepared = service.prepare_user_message(ChatInput(
+        queue_payload, queued = service.build_queue_payload(ChatInput(
             persona_id=persona_id,
             session_id=payload_session_id if payload_session_id > 0 else None,
             client_message_id=payload.get("client_message_id"),
@@ -160,6 +159,7 @@ async def _handle_chat_message(
             api_endpoint=payload.get("api_endpoint"),
             model=payload.get("model"),
         ))
+        queue_id = chat_queue_manager.enqueue_chat(queue_payload)
     except ChatServiceError as exc:
         logger.warning(
             "ws_chat_service_error user_id=%s session_id=%s persona_id=%s code=%s detail=%s",
@@ -178,120 +178,19 @@ async def _handle_chat_message(
         })
         return None
 
-    if prepared.session_created:
-        await websocket.send_json({"type": "session", "version": 1, "session_id": prepared.session.id})
+    if queue_payload.get("session_created"):
+        await websocket.send_json({"type": "session", "version": 1, "session_id": queued.session_id})
     await websocket.send_json({
         "type": "message_ack",
         "version": 1,
-        "client_message_id": prepared.user_message.client_message_id,
-        "message_id": prepared.user_message.id,
-        "session_id": prepared.session.id,
+        "client_message_id": queue_payload.get("client_message_id"),
+        "message_id": queued.user_message_id,
+        "session_id": queued.session_id,
+        "queue_id": queue_id,
+        "status": queued.status,
     })
 
-    await _stream_llm_reply(
-        websocket=websocket,
-        service=service,
-        prepared=prepared,
-        request_id=request_id,
-    )
-    return prepared.session.id
-
-
-async def _stream_llm_reply(
-    websocket: WebSocket,
-    service: ChatService,
-    prepared: PreparedChat,
-    request_id: str,
-) -> None:
-    full_reply: list[str] = []
-    chunks: queue.Queue[tuple[str, Any]] = queue.Queue()
-
-    def worker() -> None:
-        try:
-            for delta in service.stream_reply(prepared):
-                full_reply.append(delta)
-                chunks.put(("chunk", delta))
-            chunks.put(("done", None))
-        except Exception as exc:
-            logger.exception(
-                "ws_stream_reply_failed user_id=%s session_id=%s persona_id=%s provider=%s model=%s",
-                service.user_id,
-                prepared.session.id,
-                prepared.persona.id,
-                prepared.provider,
-                prepared.model,
-            )
-            chunks.put(("error", str(exc)))
-
-    thread = threading.Thread(target=worker, daemon=True)
-    thread.start()
-
-    index = 0
-    connected = True
-    error_message: str | None = None
-    while True:
-        kind, data = await asyncio.to_thread(chunks.get)
-        if kind == "chunk":
-            if connected:
-                try:
-                    await websocket.send_json({"type": "chunk", "version": 1, "delta": data, "index": index})
-                except Exception:
-                    connected = False
-            index += 1
-        elif kind == "error":
-            error_message = str(data)
-            if connected:
-                try:
-                    await websocket.send_json({
-                        "type": "error",
-                        "version": 1,
-                        "code": "SERVER_ERROR",
-                        "message": f"{error_message}（错误ID: {request_id}）",
-                        "request_id": request_id,
-                    })
-                except Exception:
-                    connected = False
-            break
-        elif kind == "done":
-            break
-
-    await asyncio.to_thread(thread.join)
-    try:
-        message_id, content, message_type, media_url = service.save_assistant_reply(prepared, "".join(full_reply))
-    except Exception:
-        logger.exception(
-            "ws_save_assistant_reply_failed user_id=%s session_id=%s persona_id=%s",
-            service.user_id,
-            prepared.session.id,
-            prepared.persona.id,
-        )
-        if connected:
-            try:
-                await websocket.send_json({
-                    "type": "error",
-                    "version": 1,
-                    "code": "SERVER_ERROR",
-                    "message": f"保存回复失败，请反馈错误ID: {request_id}",
-                    "request_id": request_id,
-                })
-            except Exception:
-                pass
-        return
-    if connected and error_message is None:
-        try:
-            await websocket.send_json({
-                "type": "done",
-                "version": 1,
-                "message_id": message_id,
-                "session_id": prepared.session.id,
-                "content": content,
-                "message_type": message_type,
-                "media_url": media_url,
-                "total_chunks": index,
-                "affinity_score": prepared.affinity_score,
-            })
-        except Exception:
-            pass
+    return queued.session_id
 
 
 def _hit_limit(key_prefix: str, limit: int) -> bool:

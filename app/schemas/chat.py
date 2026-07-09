@@ -19,14 +19,12 @@ class ChatRequest(BaseModel):
     model: Optional[str] = None
 
 
-class ChatResponse(BaseModel):
+class QueuedChatResponse(BaseModel):
+    queue_id: str
     session_id: int
-    reply: str
+    user_message_id: int
     persona_name: str
-    message_id: Optional[int] = None
-    message_type: str = "text"
-    media_url: Optional[str] = None
-    affinity_score: Optional[int] = None
+    status: str = "queued"
 
 
 class SessionBrief(BaseModel):
@@ -39,6 +37,7 @@ class SessionBrief(BaseModel):
 
 
 class MessageItem(BaseModel):
+    id: int
     role: str
     content: str
     created_at: str
@@ -53,3 +52,23 @@ class SessionDetail(BaseModel):
     title: str
     created_at: str
     messages: list[MessageItem]
+
+
+class TransferAcceptResponse(BaseModel):
+    message_id: int
+    content: str
+    status: str = "accepted"
+
+
+class InputAssistRequest(BaseModel):
+    text: str
+    action: str
+    persona_id: Optional[int] = None
+    provider: Optional[str] = None
+    api_key: Optional[str] = None
+    api_endpoint: Optional[str] = None
+    model: Optional[str] = None
+
+
+class InputAssistResponse(BaseModel):
+    text: str

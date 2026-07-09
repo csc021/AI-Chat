@@ -1,10 +1,10 @@
-# 人格分析服务 — 从聊天记录提取五层人格
+﻿# 人格分析服务 — 从聊天记录提取五层人格
 # 使用 DeepSeek 做分析（推理更强），日常聊天用智谱（速度快）
 
 import json
 import os
 
-from app.services.llm import chat as llm_chat
+from app.llm.providers import chat as llm_chat
 
 # 人格分析专用模型：DeepSeek 推理更强，适合分析任务
 ANALYSIS_PROVIDER = os.getenv("ANALYSIS_PROVIDER", "deepseek")

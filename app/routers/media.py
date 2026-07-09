@@ -6,13 +6,16 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from openai import OpenAI
 
 from app.config import IMAGE_API_KEY, IMAGE_BASE_URL, IMAGE_MODEL
-from app.schemas import ImageUploadResponse
+from app.schemas import ImageUploadResponse, VoiceOptionResponse
+from app.tts.providers import list_voice_options
 from app.utils.auth import get_current_user
 
 router = APIRouter(prefix="/media", tags=["媒体"])
 
 IMAGE_DIR = Path(__file__).resolve().parent.parent.parent / "static" / "chat-images"
 IMAGE_DIR.mkdir(parents=True, exist_ok=True)
+AUDIO_DIR = Path(__file__).resolve().parent.parent.parent / "static" / "chat-audio"
+AUDIO_DIR.mkdir(parents=True, exist_ok=True)
 
 IMAGE_EXTENSIONS = {
     "jpeg": ".jpg",
@@ -27,6 +30,22 @@ IMAGE_EXTENSIONS = {
     "svg+xml": ".svg",
 }
 MAX_IMAGE_SIZE = 8 * 1024 * 1024
+MAX_AUDIO_SIZE = 16 * 1024 * 1024
+AUDIO_EXTENSIONS = {
+    "aac": ".aac",
+    "amr": ".amr",
+    "mp4": ".m4a",
+    "mpeg": ".mp3",
+    "ogg": ".ogg",
+    "wav": ".wav",
+    "webm": ".webm",
+    "x-m4a": ".m4a",
+}
+
+
+@router.get("/voices", response_model=list[VoiceOptionResponse])
+def list_voices(user_id: int = Depends(get_current_user)):
+    return list_voice_options()
 
 
 @router.post("/images", response_model=ImageUploadResponse, status_code=201)
@@ -48,6 +67,27 @@ async def upload_chat_image(
     with open(path, "wb") as f:
         f.write(content)
     return ImageUploadResponse(url=f"/static/chat-images/{filename}")
+
+
+@router.post("/audio", response_model=ImageUploadResponse, status_code=201)
+async def upload_chat_audio(
+    file: UploadFile = File(...),
+    user_id: int = Depends(get_current_user),
+):
+    content_type = file.content_type or ""
+    if not content_type.startswith("audio/"):
+        raise HTTPException(status_code=400, detail="仅支持 audio/* 类型的音频")
+    content = await file.read()
+    if len(content) > MAX_AUDIO_SIZE:
+        raise HTTPException(status_code=413, detail="音频过大，最大支持 16MB")
+
+    subtype = content_type.split("/", 1)[1].lower()
+    ext = AUDIO_EXTENSIONS.get(subtype, ".m4a")
+    filename = f"voice_{user_id}_{uuid.uuid4().hex}{ext}"
+    path = AUDIO_DIR / filename
+    with open(path, "wb") as f:
+        f.write(content)
+    return ImageUploadResponse(url=f"/static/chat-audio/{filename}")
 
 
 @router.post("/images/generate", response_model=ImageUploadResponse)

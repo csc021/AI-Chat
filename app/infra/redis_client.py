@@ -7,6 +7,7 @@ production, configure REDIS_URL and run Redis for persistence and shared limits.
 from __future__ import annotations
 
 import time
+from collections import deque
 from typing import Any
 
 from app.config import REDIS_MAX_CONNECTIONS, REDIS_URL
@@ -21,6 +22,8 @@ class RedisClient:
     def __init__(self) -> None:
         self._client: Any | None = None
         self._memory: dict[str, tuple[Any, float | None]] = {}
+        self._streams: dict[str, deque[tuple[str, dict[str, Any]]]] = {}
+        self._stream_seq = 0
         if redis is not None:
             try:
                 pool = redis.ConnectionPool.from_url(
@@ -85,6 +88,56 @@ class RedisClient:
             except Exception:
                 return False
         return True
+
+    def xgroup_create(self, stream: str, group: str) -> None:
+        if self._client is None:
+            self._streams.setdefault(stream, deque())
+            return
+        try:
+            self._client.xgroup_create(stream, group, id="0", mkstream=True)
+        except Exception as exc:
+            if "BUSYGROUP" not in str(exc):
+                raise
+
+    def xadd(self, stream: str, fields: dict[str, Any]) -> str:
+        if self._client is not None:
+            return str(self._client.xadd(stream, fields))
+        self._stream_seq += 1
+        entry_id = f"{int(time.time() * 1000)}-{self._stream_seq}"
+        self._streams.setdefault(stream, deque()).append((entry_id, fields))
+        return entry_id
+
+    def xreadgroup(
+        self,
+        stream: str,
+        group: str,
+        consumer: str,
+        count: int = 1,
+        block_ms: int = 5000,
+    ) -> list[tuple[str, dict[str, Any]]]:
+        if self._client is not None:
+            items = self._client.xreadgroup(
+                groupname=group,
+                consumername=consumer,
+                streams={stream: ">"},
+                count=count,
+                block=block_ms,
+            )
+            if not items:
+                return []
+            return [(entry_id, fields) for _, entries in items for entry_id, fields in entries]
+
+        deadline = time.time() + (block_ms / 1000)
+        queue = self._streams.setdefault(stream, deque())
+        while time.time() <= deadline:
+            if queue:
+                return [queue.popleft()]
+            time.sleep(0.05)
+        return []
+
+    def xack(self, stream: str, group: str, entry_id: str) -> None:
+        if self._client is not None:
+            self._client.xack(stream, group, entry_id)
 
 
 redis_client = RedisClient()

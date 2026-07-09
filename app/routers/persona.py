@@ -1,4 +1,4 @@
-# 角色路由 — 创建 / 列表 / 详情 / 删除
+﻿# 角色路由 — 创建 / 列表 / 详情 / 删除
 
 from fastapi import APIRouter, Depends, UploadFile, File, Form
 from sqlalchemy.orm import Session
@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.schemas import PersonaCreate, PersonaResponse
 from app.services.persona_service import PersonaService
-from app.services.preset_personas import get_all_presets
+from app.actor.preset_personas import get_all_presets
 from app.utils.auth import get_current_user
 
 router = APIRouter(prefix="/personas", tags=["角色"])
@@ -22,15 +22,19 @@ def list_presets():
 async def create_from_preset(
     preset_id: str,
     name: str | None = Form(None),
+    gender: str | None = Form(None),
+    personality: str | None = Form(None),
     avatar_file: UploadFile | None = File(None),
     db: Session = Depends(get_db),
     user_id: int = Depends(get_current_user),
 ):
-    """从预设角色创建 Persona（支持自定义名称和头像）"""
+    """从预设角色创建 Persona（支持自定义名称、头像、性别和性格）"""
     avatar_content = await avatar_file.read() if avatar_file and avatar_file.filename else None
     return PersonaService(db, user_id).create_from_preset(
         preset_id=preset_id,
         name=name,
+        gender=gender,
+        personality=personality,
         avatar_content=avatar_content,
         avatar_filename=avatar_file.filename if avatar_file else None,
     )

@@ -58,6 +58,7 @@ services:
     environment:
       DATABASE_URL: postgresql+psycopg2://postgres:Csc%40123123@postgres:5432/ai_chat
       REDIS_URL: redis://:Csc%40123123@redis:6379/0
+      LLM_WORKER_COUNT: "5"
       TZ: Asia/Shanghai
     volumes:
       - ./logs:/app/logs

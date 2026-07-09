@@ -1,4 +1,4 @@
-"""Persistent scheduled task worker — replaces in-process threading.Timer.
+"""Legacy scheduled task helpers.
 
 Scans the scheduled_tasks table every 15 seconds and executes due tasks.
 Survives process restarts; safe for single-instance deployments.
@@ -6,9 +6,9 @@ Survives process restarts; safe for single-instance deployments.
 
 from __future__ import annotations
 
-import threading
 from datetime import datetime, timezone
 
+from app.managers.task_scanner import scanner as task_scanner
 from app.database import SessionLocal
 from app.models.models import ActiveMessage, Persona, ScheduledTask
 
@@ -91,36 +91,3 @@ def _process_due_tasks() -> dict:
         db.close()
     return stats
 
-
-class TaskScanner:
-    """Background scanner that periodically executes due scheduled tasks."""
-
-    def __init__(self, interval_seconds: int = 15) -> None:
-        self._interval = interval_seconds
-        self._thread: threading.Thread | None = None
-        self._stop_event = threading.Event()
-
-    def start(self) -> None:
-        if self._thread and self._thread.is_alive():
-            return
-        self._stop_event.clear()
-        self._thread = threading.Thread(target=self._run, daemon=True, name="task-scanner")
-        self._thread.start()
-
-    def stop(self) -> None:
-        self._stop_event.set()
-        if self._thread:
-            self._thread.join(timeout=5)
-
-    def _run(self) -> None:
-        while not self._stop_event.wait(self._interval):
-            try:
-                stats = _process_due_tasks()
-                if stats["processed"] or stats["failed"]:
-                    print(f"[task-worker] processed={stats['processed']} failed={stats['failed']}")
-            except Exception as exc:
-                print(f"[task-worker] scan error: {exc}")
-
-
-# Module-level singleton
-task_scanner = TaskScanner(interval_seconds=15)

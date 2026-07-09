@@ -1,4 +1,4 @@
-# 用户认证路由 — 注册 / 登录 / 密码找回
+﻿# 用户认证路由 — 注册 / 登录 / 密码找回
 
 import random
 import string
@@ -12,8 +12,8 @@ from app.schemas import (
     UserRegister, UserLogin, UserResponse, Token,
     RefreshTokenRequest, ForgotPasswordRequest, ResetPasswordRequest,
 )
-from app.services.email_service import send_verification_email
-from app.services.redis_client import redis_client
+from app.infra.email_service import send_verification_email
+from app.infra.redis_client import redis_client
 from app.utils.auth import (
     hash_password,
     verify_password,

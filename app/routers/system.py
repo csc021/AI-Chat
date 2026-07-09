@@ -1,4 +1,4 @@
-import time
+﻿import time
 import re
 from pathlib import Path
 
@@ -6,7 +6,7 @@ from fastapi import APIRouter, HTTPException
 import httpx
 
 from app.schemas import ApiConfigRequest, ApiStatusResponse, PingRequest, ProviderStatus
-from app.services.llm import DEFAULT_PROVIDER, PROVIDERS
+from app.llm.providers import DEFAULT_PROVIDER, PROVIDERS
 
 router = APIRouter(prefix="/system", tags=["系统"])
 

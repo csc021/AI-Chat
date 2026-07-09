@@ -1,12 +1,4 @@
-import io
-import os
-import re
-import uuid
-import zipfile
-from pathlib import Path
-from xml.etree import ElementTree
-
-from fastapi import HTTPException
+﻿from fastapi import HTTPException
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
@@ -23,17 +15,50 @@ from app.models.models import (
     UserPersonaAffinity,
 )
 from app.schemas import PersonaCreate, PersonaResponse
-from app.services.content_filter import check_public_figure
-from app.services.memory_affinity import get_or_create_affinity, sync_layer0
-from app.services.persona_analyzer import analyze_chat_log
-from app.services.preset_personas import get_all_presets, get_preset
-from app.services.sensitive_detector import detect_and_redact, has_blocked_content
+from app.domain.content_filter import check_public_figure
+from app.domain.memory_affinity import get_or_create_affinity, sync_layer0
+from app.domain.persona_analyzer import analyze_chat_log
+from app.infra.persona_avatar import save_avatar
+from app.parsers.persona_files import parse_file
+from app.actor.preset_personas import get_all_presets, get_preset
+from app.domain.sensitive_detector import detect_and_redact, has_blocked_content
 
 
 MAX_FILE_SIZE = 10 * 1024 * 1024
-MAX_AVATAR_SIZE = 5 * 1024 * 1024
-AVATAR_DIR = Path(__file__).resolve().parent.parent.parent / "static" / "avatars"
-AVATAR_DIR.mkdir(parents=True, exist_ok=True)
+MAX_PRESET_CUSTOM_FIELD_LEN = 80
+
+GENDERED_RELATION_TERMS: dict[str, str] = {
+    "妈妈": "女",
+    "母亲": "女",
+    "妈": "女",
+    "奶奶": "女",
+    "姥姥": "女",
+    "外婆": "女",
+    "姑姑": "女",
+    "阿姨": "女",
+    "姨妈": "女",
+    "姐姐": "女",
+    "妹妹": "女",
+    "女友": "女",
+    "老婆": "女",
+    "爸爸": "男",
+    "父亲": "男",
+    "爸": "男",
+    "爷爷": "男",
+    "姥爷": "男",
+    "外公": "男",
+    "叔叔": "男",
+    "伯伯": "男",
+    "舅舅": "男",
+    "哥哥": "男",
+    "弟弟": "男",
+    "男友": "男",
+    "老公": "男",
+}
+
+FIXED_GENDER_PRESETS: dict[str, str] = {
+    "preset_1": "女",
+}
 
 
 class PersonaService:
@@ -48,6 +73,8 @@ class PersonaService:
         self,
         preset_id: str,
         name: str | None,
+        gender: str | None = None,
+        personality: str | None = None,
         avatar_content: bytes | None = None,
         avatar_filename: str | None = None,
     ) -> PersonaResponse:
@@ -55,13 +82,20 @@ class PersonaService:
         if not preset:
             raise HTTPException(status_code=404, detail="预设角色不存在")
 
-        avatar_url = self._save_avatar(avatar_content, avatar_filename) if avatar_content else None
+        display_name = name.strip() if name and name.strip() else preset["name"]
+        persona_data = self._customize_preset_persona_data(
+            preset=preset,
+            display_name=display_name,
+            gender=gender,
+            personality=personality,
+        )
+        avatar_url = save_avatar(avatar_content, avatar_filename) if avatar_content else None
         persona = Persona(
             user_id=self.user_id,
-            name=name.strip() if name else preset["name"],
+            name=display_name,
             avatar=avatar_url,
-            persona_data=sync_layer0(preset["persona_data"]),
-            source_text=f"从预设「{preset['name']}」创建",
+            persona_data=persona_data,
+            source_text=self._preset_source_text(preset["name"], persona_data.get("preset_customization") or {}),
             source_type="preset",
         )
         self.db.add(persona)
@@ -115,7 +149,7 @@ class PersonaService:
         if name is not None and name.strip():
             persona.name = name.strip()
         if avatar_content:
-            persona.avatar = self._save_avatar(avatar_content, avatar_filename)
+            persona.avatar = save_avatar(avatar_content, avatar_filename)
         self.db.commit()
         self.db.refresh(persona)
         return self._to_response(persona)
@@ -143,7 +177,7 @@ class PersonaService:
         persona = Persona(
             user_id=self.user_id,
             name=name,
-            avatar=self._save_avatar(avatar_content, avatar_filename) if avatar_content else avatar,
+            avatar=save_avatar(avatar_content, avatar_filename) if avatar_content else avatar,
             persona_data=sync_layer0(persona_data),
             source_text=text[:500],
             source_type="uploaded",
@@ -203,6 +237,89 @@ class PersonaService:
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"人格分析失败: {exc}") from exc
 
+    def _customize_preset_persona_data(
+        self,
+        *,
+        preset: dict,
+        display_name: str,
+        gender: str | None,
+        personality: str | None,
+    ) -> dict:
+        persona_data = sync_layer0(preset["persona_data"])
+        identity = dict(persona_data.get("layer1_identity") or {})
+        speech = dict(persona_data.get("layer2_speech_style") or {})
+        emotion = dict(persona_data.get("layer3_social_emotion") or {})
+        rules = list(persona_data.get("layer0_hard_rules") or [])
+
+        identity["name"] = display_name
+
+        fixed_gender = self._fixed_gender_for_preset(preset["id"], display_name)
+        custom_gender = self._clean_custom_field(gender)
+        effective_gender = fixed_gender or custom_gender
+        if effective_gender:
+            identity["gender"] = effective_gender
+            if fixed_gender:
+                rules.append(
+                    f"你的性别/亲属身份由预设或称谓固定为「{effective_gender}」，不得被用户改成其他性别。"
+                )
+            else:
+                rules.append(f"用户创建角色时设定你的性别为「{effective_gender}」，后续对话必须保持一致。")
+
+        custom_personality = self._clean_custom_field(personality)
+        if custom_personality:
+            emotion["user_custom_personality"] = custom_personality
+            base_tendency = emotion.get("interpersonal_tendency", "")
+            emotion["interpersonal_tendency"] = (
+                f"{base_tendency}；用户补充性格：{custom_personality}"
+                if base_tendency
+                else custom_personality
+            )
+            rules.append(f"用户创建角色时补充的性格设定：{custom_personality}。在不违反关系身份和硬规则的前提下优先体现。")
+
+        speech["how_they_call_themselves"] = speech.get("how_they_call_themselves") or display_name
+        persona_data["layer1_identity"] = identity
+        persona_data["layer2_speech_style"] = speech
+        persona_data["layer3_social_emotion"] = emotion
+        persona_data["layer0_hard_rules"] = self._dedupe_rules(rules)
+        persona_data["preset_customization"] = {
+            "gender": effective_gender,
+            "gender_locked": fixed_gender is not None,
+            "personality": custom_personality,
+        }
+        return persona_data
+
+    def _fixed_gender_for_preset(self, preset_id: str, display_name: str) -> str | None:
+        if preset_id in FIXED_GENDER_PRESETS:
+            return FIXED_GENDER_PRESETS[preset_id]
+        for term, gender in GENDERED_RELATION_TERMS.items():
+            if term in display_name:
+                return gender
+        return None
+
+    def _clean_custom_field(self, value: str | None) -> str | None:
+        clean = (value or "").strip()
+        if not clean:
+            return None
+        return clean[:MAX_PRESET_CUSTOM_FIELD_LEN]
+
+    def _dedupe_rules(self, rules: list) -> list[str]:
+        deduped: list[str] = []
+        for rule in rules:
+            text = str(rule).strip()
+            if text and text not in deduped:
+                deduped.append(text)
+        return deduped
+
+    def _preset_source_text(self, preset_name: str, customization: dict) -> str:
+        parts = [f"从预设「{preset_name}」创建"]
+        gender = customization.get("gender")
+        personality = customization.get("personality")
+        if gender:
+            parts.append(f"性别：{gender}")
+        if personality:
+            parts.append(f"性格：{personality}")
+        return "；".join(parts)
+
     def _get_owned_persona(self, persona_id: int) -> Persona:
         persona = self.db.query(Persona).filter(
             Persona.id == persona_id,
@@ -211,18 +328,6 @@ class PersonaService:
         if not persona:
             raise HTTPException(status_code=404, detail="角色不存在")
         return persona
-
-    def _save_avatar(self, content: bytes | None, filename: str | None) -> str | None:
-        if not content:
-            return None
-        if len(content) > MAX_AVATAR_SIZE:
-            raise HTTPException(status_code=413, detail="头像文件过大，最大支持 5MB")
-        ext = os.path.splitext(filename or "avatar.jpg")[1] or ".jpg"
-        avatar_filename = f"persona_{uuid.uuid4().hex}{ext}"
-        avatar_filepath = AVATAR_DIR / avatar_filename
-        with open(avatar_filepath, "wb") as file:
-            file.write(content)
-        return f"/static/avatars/{avatar_filename}"
 
     def _last_message_payload(self, persona_id: int) -> dict | None:
         last_message = (
@@ -258,104 +363,3 @@ class PersonaService:
             affinity_score=affinity_score,
             last_message=last_message,
         )
-
-
-def parse_file(content: bytes, filename: str) -> str:
-    fn = filename.lower()
-    if fn.endswith(".docx"):
-        text = _parse_docx(content)
-        text = _clean_wechat_format(text)
-        if len(text.strip()) < 50:
-            raise HTTPException(status_code=400, detail="聊天记录内容太少，至少需要50字")
-        return text
-
-    if fn.endswith(".doc"):
-        text = _parse_doc_binary(content)
-        text = _clean_wechat_format(text)
-        if len(text.strip()) < 50:
-            raise HTTPException(status_code=400, detail="聊天记录内容太少，至少需要 50 字。\n如文件为旧版 .doc 格式，请先另存为 .docx 或 .txt 后重新上传。")
-        return text
-
-    for enc in ["utf-8", "gbk", "gb2312", "latin-1"]:
-        try:
-            text = content.decode(enc)
-            break
-        except UnicodeDecodeError:
-            continue
-    else:
-        raise HTTPException(status_code=400, detail="无法解码文件，请使用 UTF-8 或 GBK 编码")
-
-    if fn.endswith((".html", ".htm")):
-        text = _strip_html(text)
-    text = _clean_wechat_format(text)
-    if len(text.strip()) < 50:
-        raise HTTPException(status_code=400, detail="聊天记录内容太少，至少需要50字")
-    return text
-
-
-def _parse_docx(content: bytes) -> str:
-    try:
-        with zipfile.ZipFile(io.BytesIO(content)) as zf:
-            if "word/document.xml" not in zf.namelist():
-                raise HTTPException(status_code=400, detail="无效的 docx 文件：缺少 document.xml")
-            xml_content = zf.read("word/document.xml").decode("utf-8")
-    except zipfile.BadZipFile as exc:
-        raise HTTPException(status_code=400, detail="文件损坏或不是有效的 docx 格式") from exc
-
-    root = ElementTree.fromstring(xml_content)
-    paragraphs = []
-    for p in root.iter("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}p"):
-        texts = [
-            t.text
-            for t in p.iter("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}t")
-            if t.text
-        ]
-        if texts:
-            paragraphs.append("".join(texts))
-    return "\n".join(paragraphs)
-
-
-def _parse_doc_binary(content: bytes) -> str:
-    text_blocks = []
-    current = []
-    for byte in content:
-        if 32 <= byte < 127 or byte in (10, 13):
-            current.append(chr(byte))
-        elif current:
-            block = "".join(current).strip()
-            if len(block) > 3:
-                text_blocks.append(block)
-            current = []
-    if current:
-        block = "".join(current).strip()
-        if len(block) > 3:
-            text_blocks.append(block)
-
-    for enc in ["utf-8", "gbk", "gb2312"]:
-        try:
-            decoded = content.decode(enc, errors="ignore")
-            text_blocks.extend(
-                re.findall(
-                    r"[一-鿿　-〿＀-￯\w\s，。！？、；：\"\"''（）…—\-\.\,\!\?\;\:\(\)\[\]\@\#\$\%\^\&\*\+\=\/\\\|～]{10,}",
-                    decoded,
-                )
-            )
-            break
-        except UnicodeDecodeError:
-            continue
-    return "\n".join(text_blocks)
-
-
-def _strip_html(html: str) -> str:
-    text = re.sub(r"<br\s*/?>", "\n", html, flags=re.IGNORECASE)
-    text = re.sub(r"<[^>]+>", "", text)
-    text = re.sub(r"&nbsp;", " ", text)
-    text = re.sub(r"&\w+;", "", text)
-    return text
-
-
-def _clean_wechat_format(text: str) -> str:
-    text = re.sub(r"\d{4}[-/]\d{2}[-/]\d{2}\s+\d{2}:\d{2}:\d{2}\s+\S+", "", text)
-    text = re.sub(r"^\d{2}:\d{2}$", "", text, flags=re.MULTILINE)
-    text = re.sub(r"\n{3,}", "\n\n", text)
-    return text.strip()
