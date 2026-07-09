@@ -1,16 +1,22 @@
 """聊天路由 — 对话、流式输出、会话管理"""
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.models.models import ChatSession, ConversationSummary, Favorite, Message
+from app.managers.queue_manager import chat_queue_manager
 from app.schemas import (
-    ChatRequest, ChatResponse,
+    ChatRequest,
+    InputAssistRequest,
+    InputAssistResponse,
+    QueuedChatResponse,
     SessionBrief, SessionDetail, MessageItem,
+    TransferAcceptResponse,
 )
-from app.services.chat_service import ChatInput, ChatService, ChatServiceError
+from app.services.chat_service import ChatService
+from app.chat.types import ChatInput, ChatServiceError
 from app.utils.auth import get_current_user
 
 router = APIRouter(prefix="/chat", tags=["聊天"])
@@ -18,16 +24,16 @@ router = APIRouter(prefix="/chat", tags=["聊天"])
 
 # ===== 聊天 =====
 
-@router.post("/send", response_model=ChatResponse)
+@router.post("/send", response_model=QueuedChatResponse)
 def send_message(
     req: ChatRequest,
     db: Session = Depends(get_db),
     user_id: int = Depends(get_current_user),
 ):
-    """发送消息，返回完整 AI 回复"""
+    """发送消息并写入 LLM 队列，AI 回复由后台 worker 生成后通过 WebSocket 推送。"""
     service = ChatService(db, user_id)
     try:
-        result = service.send_message(ChatInput(
+        payload, queued = service.build_queue_payload(ChatInput(
             persona_id=req.persona_id,
             session_id=req.session_id,
             client_message_id=req.client_message_id,
@@ -41,17 +47,16 @@ def send_message(
             api_endpoint=req.api_endpoint,
             model=req.model,
         ))
+        queue_id = chat_queue_manager.enqueue_chat(payload)
     except ChatServiceError as exc:
         raise HTTPException(exc.status_code, exc.detail) from exc
 
-    return ChatResponse(
-        session_id=result.session_id,
-        reply=result.reply,
-        persona_name=result.persona_name,
-        message_id=result.message_id,
-        message_type=result.message_type,
-        media_url=result.media_url,
-        affinity_score=result.affinity_score,
+    return QueuedChatResponse(
+        queue_id=queue_id,
+        session_id=queued.session_id,
+        user_message_id=queued.user_message_id,
+        persona_name=queued.persona_name,
+        status=queued.status,
     )
 
 
@@ -60,10 +65,11 @@ def send_message(
 @router.get("/pending/{session_id}")
 def get_pending_reply(
     session_id: int,
+    after_message_id: int | None = Query(None),
     db: Session = Depends(get_db),
     user_id: int = Depends(get_current_user),
 ):
-    """客户端重连后获取最近一条 AI 回复（用于 WebSocket 断连后的恢复）"""
+    """客户端重连后获取 AI 回复（用于 WebSocket 断连后的恢复）。"""
     session = db.query(ChatSession).filter(
         ChatSession.id == session_id,
         ChatSession.user_id == user_id,
@@ -71,18 +77,41 @@ def get_pending_reply(
     if not session:
         raise HTTPException(404, "会话不存在")
 
+    query = db.query(Message).filter(Message.session_id == session_id, Message.role == "ai")
+    if after_message_id:
+        user_message = (
+            db.query(Message)
+            .filter(
+                Message.id == after_message_id,
+                Message.session_id == session_id,
+                Message.role == "user",
+            )
+            .first()
+        )
+        if not user_message:
+            raise HTTPException(404, "用户消息不存在")
+        query = query.filter(Message.id > after_message_id).order_by(Message.id.asc())
+    else:
+        query = query.order_by(Message.created_at.desc(), Message.id.desc())
+
     last_ai = (
-        db.query(Message)
-        .filter(Message.session_id == session_id, Message.role == "ai")
-        .order_by(Message.created_at.desc())
+        query
         .first()
     )
     if not last_ai:
-        return {"reply": None, "session_id": session_id}
+        status = None
+        if after_message_id:
+            user_message = db.query(Message).filter(Message.id == after_message_id).first()
+            status = user_message.status if user_message else None
+        return {"reply": None, "session_id": session_id, "status": status or "pending"}
     return {
         "reply": last_ai.content,
         "session_id": session_id,
+        "message_id": last_ai.id,
+        "message_type": last_ai.message_type or "text",
+        "media_url": last_ai.media_url,
         "created_at": last_ai.created_at.isoformat(),
+        "status": last_ai.status or "sent",
     }
 
 
@@ -140,6 +169,7 @@ def get_session(
         created_at=session.created_at.isoformat(),
         messages=[
             MessageItem(
+                id=m.id,
                 role=m.role,
                 content=m.content,
                 created_at=m.created_at.isoformat(),
@@ -181,3 +211,41 @@ def delete_session(
     db.query(Message).filter(Message.session_id == session_id).delete()
     db.delete(session)
     db.commit()
+
+
+@router.post("/messages/{message_id}/transfer/accept", response_model=TransferAcceptResponse)
+def accept_transfer(
+    message_id: int,
+    db: Session = Depends(get_db),
+    user_id: int = Depends(get_current_user),
+):
+    """确认收取 AI 发来的模拟转账。"""
+    service = ChatService(db, user_id)
+    try:
+        accepted_message_id, content = service.accept_transfer(message_id)
+    except ChatServiceError as exc:
+        raise HTTPException(exc.status_code, exc.detail) from exc
+    return TransferAcceptResponse(message_id=accepted_message_id, content=content)
+
+
+@router.post("/input-assist", response_model=InputAssistResponse)
+def input_assist(
+    req: InputAssistRequest,
+    db: Session = Depends(get_db),
+    user_id: int = Depends(get_current_user),
+):
+    """基于当前输入生成可编辑的改写结果。"""
+    service = ChatService(db, user_id)
+    try:
+        text = service.assist_input(
+            text=req.text,
+            action=req.action,
+            persona_id=req.persona_id,
+            provider=req.provider,
+            api_key=req.api_key,
+            api_endpoint=req.api_endpoint,
+            model=req.model,
+        )
+    except ChatServiceError as exc:
+        raise HTTPException(exc.status_code, exc.detail) from exc
+    return InputAssistResponse(text=text)
