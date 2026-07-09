@@ -3,14 +3,20 @@
 from __future__ import annotations
 
 import threading
+import logging
+from time import perf_counter
 from typing import Any
 
 from app.config import LLM_WORKER_COUNT
 from app.database import SessionLocal
+from app.logging_utils import elapsed_ms, new_request_id, set_request_id
 from app.managers.connection_manager import push_chat_result_nowait
 from app.managers.queue_manager import chat_queue_manager
 from app.services.chat_service import ChatService
 from app.chat.types import ChatServiceError
+
+logger = logging.getLogger("app.worker.llm")
+perf_logger = logging.getLogger("app.perf.chat")
 
 
 class LLMWorkerManager:
@@ -55,21 +61,33 @@ class LLMWorkerManager:
                 if item is None:
                     continue
                 entry_id, payload = item
-                self._process_payload(payload)
+                self._process_payload(payload, consumer, entry_id)
                 should_ack = True
             except Exception as exc:
-                print(f"[{consumer}] error: {exc}")
+                logger.exception("llm_worker_error consumer=%s entry_id=%s error=%s", consumer, entry_id, exc)
             finally:
                 if entry_id is not None and should_ack:
                     try:
                         chat_queue_manager.ack(entry_id)
                     except Exception as exc:
-                        print(f"[{consumer}] ack error: {exc}")
+                        logger.exception("llm_worker_ack_error consumer=%s entry_id=%s error=%s", consumer, entry_id, exc)
 
-    def _process_payload(self, payload: dict[str, Any]) -> None:
+    def _process_payload(self, payload: dict[str, Any], consumer: str, entry_id: str) -> None:
+        request_id = str(payload.get("request_id") or new_request_id())
+        set_request_id(request_id)
+        started = perf_counter()
         db = SessionLocal()
         try:
             user_id = int(payload["user_id"])
+            perf_logger.info(
+                "chat_perf stage=worker_payload_received consumer=%s entry_id=%s user_id=%s session_id=%s user_message_id=%s client_message_id=%s",
+                consumer,
+                entry_id,
+                user_id,
+                payload.get("session_id"),
+                payload.get("user_message_id"),
+                payload.get("client_message_id"),
+            )
             service = ChatService(db, user_id)
             try:
                 result = service.complete_queued_message(payload)
@@ -82,6 +100,15 @@ class LLMWorkerManager:
                     media_url=result.media_url,
                     affinity_score=result.affinity_score,
                     client_message_id=payload.get("client_message_id"),
+                )
+                perf_logger.info(
+                    "chat_perf stage=worker_push_submitted consumer=%s entry_id=%s user_id=%s session_id=%s message_id=%s total_ms=%s",
+                    consumer,
+                    entry_id,
+                    user_id,
+                    result.session_id,
+                    result.message_id,
+                    elapsed_ms(started),
                 )
             except ChatServiceError as exc:
                 user_message_id = payload.get("user_message_id")
@@ -97,6 +124,15 @@ class LLMWorkerManager:
                     affinity_score=payload.get("affinity_score"),
                     client_message_id=payload.get("client_message_id"),
                     error_code=exc.code,
+                )
+                perf_logger.info(
+                    "chat_perf stage=worker_error_pushed consumer=%s entry_id=%s user_id=%s session_id=%s code=%s total_ms=%s",
+                    consumer,
+                    entry_id,
+                    user_id,
+                    payload.get("session_id"),
+                    exc.code,
+                    elapsed_ms(started),
                 )
         finally:
             db.close()

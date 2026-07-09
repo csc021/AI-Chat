@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from time import perf_counter
 from typing import Any
@@ -38,6 +39,8 @@ from app.domain.sticker_service import resolve_sticker_reply
 from app.tts.gateway import TTSGateway, TTSGatewayError
 from app.tts.providers import resolve_voice_id
 
+perf_logger = logging.getLogger("app.perf.chat")
+
 
 _AI_TRANSFER_PATTERN = re.compile(
     r"\[\[TRANSFER\s+amount=(?P<amount>\d{1,8}(?:\.\d{1,2})?)(?:\s+note=(?P<note>[^\]]{0,80}))?\]\]"
@@ -58,6 +61,7 @@ class ChatService:
         self.summary_service = ConversationSummaryService(db)
 
     def prepare_user_message(self, data: ChatInput) -> PreparedChat:
+        started = perf_counter()
         content = data.message.strip()
         is_image_message = data.message_type == "image" and bool(data.media_url)
         is_voice_message = data.message_type == "voice" and bool(data.media_url)
@@ -71,6 +75,12 @@ class ChatService:
         )
         if not persona:
             raise ChatServiceError(404, "人格角色不存在", "PERSONA_NOT_FOUND")
+        perf_logger.info(
+            "chat_perf stage=persona_loaded user_id=%s persona_id=%s elapsed_ms=%s",
+            self.user_id,
+            data.persona_id,
+            int((perf_counter() - started) * 1000),
+        )
 
         session_created = False
         if data.session_id and data.session_id > 0:
@@ -93,12 +103,26 @@ class ChatService:
             self.db.commit()
             self.db.refresh(session)
             session_created = True
+        perf_logger.info(
+            "chat_perf stage=session_ready user_id=%s session_id=%s session_created=%s elapsed_ms=%s",
+            self.user_id,
+            session.id,
+            session_created,
+            int((perf_counter() - started) * 1000),
+        )
 
         history = (
             self.db.query(Message)
             .filter(Message.session_id == session.id)
             .order_by(Message.created_at, Message.id)
             .all()
+        )
+        perf_logger.info(
+            "chat_perf stage=history_loaded user_id=%s session_id=%s history_count=%s elapsed_ms=%s",
+            self.user_id,
+            session.id,
+            len(history),
+            int((perf_counter() - started) * 1000),
         )
 
         user_message = Message(
@@ -113,7 +137,15 @@ class ChatService:
         self.db.add(user_message)
         self.db.commit()
         self.db.refresh(user_message)
+        perf_logger.info(
+            "chat_perf stage=user_message_saved user_id=%s session_id=%s user_message_id=%s elapsed_ms=%s",
+            self.user_id,
+            session.id,
+            user_message.id,
+            int((perf_counter() - started) * 1000),
+        )
 
+        memory_started = perf_counter()
         for event in extract_memory_events(self.db, self.user_id, persona.id, content):
             if event.confirmed:
                 self.memory_service.index_event(event)
@@ -124,6 +156,16 @@ class ChatService:
         if semantic_memory:
             memory_block += "\n【语义记忆】\n" + semantic_memory
         summary_block = self.summary_service.latest_summary_text(session.id)
+        perf_logger.info(
+            "chat_perf stage=memory_context_ready user_id=%s session_id=%s user_message_id=%s stage_ms=%s elapsed_ms=%s memory_chars=%s summary_chars=%s",
+            self.user_id,
+            session.id,
+            user_message.id,
+            int((perf_counter() - memory_started) * 1000),
+            int((perf_counter() - started) * 1000),
+            len(memory_block),
+            len(summary_block),
+        )
         provider, client, model = self.llm_gateway.resolve_provider(
             data.provider,
             data.api_key,
@@ -149,6 +191,15 @@ class ChatService:
                 audio_summary = self.llm_gateway.describe_audio(data.media_url or "", content)
             except Exception:
                 audio_summary = None
+        if image_summary or audio_summary:
+            perf_logger.info(
+                "chat_perf stage=media_summary_ready user_id=%s session_id=%s user_message_id=%s message_type=%s elapsed_ms=%s",
+                self.user_id,
+                session.id,
+                user_message.id,
+                data.message_type,
+                int((perf_counter() - started) * 1000),
+            )
         llm_messages = build_chat_messages(
             persona=persona,
             history=history,
@@ -163,6 +214,16 @@ class ChatService:
             use_multimodal_image=use_multimodal_image,
             use_multimodal_audio=use_multimodal_audio,
             roleplay=data.roleplay_mode,
+        )
+        perf_logger.info(
+            "chat_perf stage=prompt_built user_id=%s session_id=%s user_message_id=%s provider=%s model=%s message_count=%s elapsed_ms=%s streaming=false ttft_ms=null",
+            self.user_id,
+            session.id,
+            user_message.id,
+            provider,
+            model,
+            len(llm_messages),
+            int((perf_counter() - started) * 1000),
         )
         return PreparedChat(
             session=session,
@@ -180,12 +241,29 @@ class ChatService:
         )
 
     def build_queue_payload(self, data: ChatInput) -> tuple[dict[str, Any], QueuedChatResult]:
+        started = perf_counter()
         prepared = self.prepare_user_message(data)
         prepared.user_message.status = "queued"
         self.db.commit()
+        perf_logger.info(
+            "chat_perf stage=queue_payload_built user_id=%s session_id=%s user_message_id=%s elapsed_ms=%s",
+            self.user_id,
+            prepared.session.id,
+            prepared.user_message.id,
+            int((perf_counter() - started) * 1000),
+        )
         return build_chat_queue_payload(self.user_id, data, prepared)
 
     def complete_queued_message(self, payload: dict[str, Any]) -> ChatResult:
+        started_total = perf_counter()
+        perf_logger.info(
+            "chat_perf stage=worker_message_started user_id=%s session_id=%s user_message_id=%s client_message_id=%s queue_wait_ms=%s",
+            self.user_id,
+            payload.get("session_id"),
+            payload.get("user_message_id"),
+            payload.get("client_message_id"),
+            _queue_wait_ms(payload),
+        )
         session = (
             self.db.query(ChatSession)
             .filter(ChatSession.id == int(payload["session_id"]), ChatSession.user_id == self.user_id)
@@ -230,6 +308,13 @@ class ChatService:
             delay_seconds=payload.get("delay_seconds"),
             affinity_score=payload.get("affinity_score"),
         )
+        perf_logger.info(
+            "chat_perf stage=worker_context_loaded user_id=%s session_id=%s user_message_id=%s elapsed_ms=%s",
+            self.user_id,
+            session.id,
+            user_message.id,
+            int((perf_counter() - started_total) * 1000),
+        )
 
         reply_parts: list[str] = []
         if not prepared.persona_mode:
@@ -240,6 +325,14 @@ class ChatService:
         usage: dict[str, int | None] = {"prompt_tokens": None, "completion_tokens": None, "latency_ms": None}
         try:
             with acquire_llm_slot(self.user_id):
+                perf_logger.info(
+                    "chat_perf stage=llm_request_started user_id=%s session_id=%s user_message_id=%s provider=%s model=%s streaming=false ttft_ms=null",
+                    self.user_id,
+                    session.id,
+                    user_message.id,
+                    prepared.provider,
+                    prepared.model,
+                )
                 reply, usage = self.llm_gateway.chat(
                     prepared.llm_messages,
                     provider=prepared.provider,
@@ -247,6 +340,19 @@ class ChatService:
                     model=prepared.model,
                 )
             reply_parts.append(clean_chat_mode_reply(reply, prepared))
+            perf_logger.info(
+                "chat_perf stage=llm_request_completed user_id=%s session_id=%s user_message_id=%s provider=%s model=%s llm_latency_ms=%s elapsed_ms=%s prompt_tokens=%s completion_tokens=%s reply_chars=%s",
+                self.user_id,
+                session.id,
+                user_message.id,
+                prepared.provider,
+                prepared.model,
+                usage.get("latency_ms"),
+                int((perf_counter() - started) * 1000),
+                usage.get("prompt_tokens"),
+                usage.get("completion_tokens"),
+                len(reply),
+            )
         except LLMConcurrencyError as exc:
             status = "error"
             log_llm_request(self.db, self.user_id, prepared, status, int((perf_counter() - started) * 1000))
@@ -273,9 +379,28 @@ class ChatService:
             usage.get("prompt_tokens"),
             usage.get("completion_tokens"),
         )
+        save_started = perf_counter()
         message_id, reply, message_type, media_url = self.save_assistant_reply(prepared, "".join(reply_parts))
+        perf_logger.info(
+            "chat_perf stage=assistant_reply_saved user_id=%s session_id=%s user_message_id=%s assistant_message_id=%s message_type=%s stage_ms=%s elapsed_ms=%s",
+            self.user_id,
+            session.id,
+            user_message.id,
+            message_id,
+            message_type,
+            int((perf_counter() - save_started) * 1000),
+            int((perf_counter() - started_total) * 1000),
+        )
         user_message.status = "sent"
         self.db.commit()
+        perf_logger.info(
+            "chat_perf stage=worker_message_completed user_id=%s session_id=%s user_message_id=%s assistant_message_id=%s total_ms=%s",
+            self.user_id,
+            session.id,
+            user_message.id,
+            message_id,
+            int((perf_counter() - started_total) * 1000),
+        )
         return ChatResult(
             session_id=session.id,
             reply=reply,
@@ -581,3 +706,15 @@ def prepared_safe_uuid() -> str:
     import uuid
 
     return uuid.uuid4().hex
+
+
+def _queue_wait_ms(payload: dict[str, Any]) -> int | None:
+    try:
+        enqueued_at_ms = int(payload.get("enqueued_at_ms") or 0)
+    except (TypeError, ValueError):
+        return None
+    if enqueued_at_ms <= 0:
+        return None
+    import time
+
+    return int(time.time() * 1000) - enqueued_at_ms

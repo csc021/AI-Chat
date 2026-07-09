@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 import uuid
 from contextvars import ContextVar
 from logging.handlers import RotatingFileHandler
@@ -25,6 +26,14 @@ def new_request_id() -> str:
 
 def set_request_id(request_id: str) -> None:
     request_id_var.set(request_id or "-")
+
+
+def epoch_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def elapsed_ms(started: float) -> int:
+    return int((time.perf_counter() - started) * 1000)
 
 
 def configure_logging() -> None:

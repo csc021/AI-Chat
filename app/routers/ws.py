@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.config import RATE_LIMIT_CHAT_PER_MINUTE, RATE_LIMIT_WS_CONNECT_PER_MINUTE
 from app.database import SessionLocal
-from app.logging_utils import new_request_id, set_request_id
+from app.logging_utils import elapsed_ms, epoch_ms, new_request_id, set_request_id
 from app.managers.connection_manager import manager
 from app.managers.queue_manager import chat_queue_manager
 from app.services.chat_service import ChatService
@@ -21,6 +21,7 @@ from app.utils.auth import decode_token
 
 router = APIRouter(tags=["WebSocket"])
 logger = logging.getLogger("app.ws")
+perf_logger = logging.getLogger("app.perf.chat")
 
 
 @router.websocket("/ws/chat/{chat_session_id}")
@@ -76,6 +77,8 @@ async def websocket_endpoint(
         await websocket.send_json({"type": "connected", "version": 1, "session_id": active_session_id})
         while True:
             payload = await websocket.receive_json()
+            received_epoch_ms = epoch_ms()
+            received_started = time.perf_counter()
             msg_type = payload.get("type")
             if msg_type == "ping":
                 await websocket.send_json({"type": "pong", "version": 1, "ts": int(time.time())})
@@ -87,18 +90,37 @@ async def websocket_endpoint(
                 await websocket.send_json({"type": "error", "version": 1, "code": "RATE_LIMITED", "message": "聊天消息发送过于频繁"})
                 continue
 
+            message_request_id = new_request_id()
+            set_request_id(message_request_id)
+            perf_logger.info(
+                "chat_perf stage=ws_message_received user_id=%s session_id=%s client_message_id=%s message_type=%s content_len=%s received_at_ms=%s",
+                user_id,
+                active_session_id,
+                payload.get("client_message_id"),
+                payload.get("message_type") or "text",
+                len(str(payload.get("content") or "")),
+                received_epoch_ms,
+            )
             new_session_id = await _handle_chat_message(
                 db,
                 websocket,
                 user_id,
                 route_session_id,
                 payload,
-                ws_request_id,
+                message_request_id,
+                received_epoch_ms,
+                received_started,
             )
             if new_session_id and new_session_id != active_session_id:
                 active_session_id = new_session_id
-    except WebSocketDisconnect:
-        pass
+    except WebSocketDisconnect as exc:
+        logger.info(
+            "ws_disconnected user_id=%s session_id=%s code=%s reason=%s",
+            user_id,
+            active_session_id,
+            getattr(exc, "code", None),
+            getattr(exc, "reason", None),
+        )
     except Exception:
         logger.exception("ws_unhandled_exception user_id=%s session_id=%s", user_id, active_session_id)
         try:
@@ -112,7 +134,7 @@ async def websocket_endpoint(
         except Exception:
             pass
     finally:
-        manager.disconnect(user_id, route_session_id, websocket)
+        manager.disconnect(user_id, active_session_id, websocket)
         db.close()
 
 
@@ -123,6 +145,8 @@ async def _handle_chat_message(
     chat_session_id: int,
     payload: dict[str, Any],
     request_id: str,
+    received_epoch_ms: int,
+    received_started: float,
 ) -> int | None:
     content = str(payload.get("content") or "").strip()
     message_type = str(payload.get("message_type") or "text").strip() or "text"
@@ -159,6 +183,10 @@ async def _handle_chat_message(
             api_endpoint=payload.get("api_endpoint"),
             model=payload.get("model"),
         ))
+        queue_payload["request_id"] = request_id
+        queue_payload["received_at_ms"] = received_epoch_ms
+        queue_payload["prepared_at_ms"] = epoch_ms()
+        queue_payload["enqueued_at_ms"] = epoch_ms()
         queue_id = chat_queue_manager.enqueue_chat(queue_payload)
     except ChatServiceError as exc:
         logger.warning(
@@ -189,6 +217,17 @@ async def _handle_chat_message(
         "queue_id": queue_id,
         "status": queued.status,
     })
+    perf_logger.info(
+        "chat_perf stage=ws_message_enqueued user_id=%s session_id=%s persona_id=%s client_message_id=%s user_message_id=%s queue_id=%s elapsed_ms=%s prepare_and_enqueue_ms=%s",
+        user_id,
+        queued.session_id,
+        persona_id,
+        queue_payload.get("client_message_id"),
+        queued.user_message_id,
+        queue_id,
+        epoch_ms() - received_epoch_ms,
+        elapsed_ms(received_started),
+    )
 
     return queued.session_id
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from time import perf_counter
 from concurrent.futures import Future
 from typing import Any
 
@@ -87,22 +88,27 @@ class ConnectionManager:
             )
             return False
         try:
+            started = perf_counter()
             await websocket.send_json(message)
             logger.info(
-                "ws_push_delivered user_id=%s session_id=%s type=%s message_id=%s",
+                "ws_push_delivered user_id=%s session_id=%s type=%s message_id=%s send_ms=%s content_len=%s",
                 user_id,
                 session_id,
                 message.get("type"),
                 message.get("message_id"),
+                int((perf_counter() - started) * 1000),
+                len(str(message.get("content") or "")),
             )
             return True
-        except Exception:
+        except Exception as exc:
             logger.exception(
-                "ws_push_failed user_id=%s session_id=%s type=%s message_id=%s",
+                "ws_push_failed user_id=%s session_id=%s type=%s message_id=%s error_type=%s error=%s",
                 user_id,
                 session_id,
                 message.get("type"),
                 message.get("message_id"),
+                type(exc).__name__,
+                exc,
             )
             self.disconnect(user_id, session_id, websocket)
             return False
