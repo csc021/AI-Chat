@@ -178,20 +178,6 @@ def extract_memory_events(db: Session, user_id: int, persona_id: int, text: str)
             confirmed=False,
         ))
 
-    delay = parse_delay_seconds(text)
-    if delay:
-        created.append(MemoryEvent(
-            user_id=user_id,
-            persona_id=persona_id,
-            event_type="key_time",
-            title=text.strip().replace("\n", " ")[:80],
-            description="用户提出了定时或延迟动作请求",
-            event_time=now + timedelta(seconds=delay),
-            importance=5,
-            ai_generated=True,
-            confirmed=False,
-        ))
-
     for item in created[:3]:
         exists = db.query(MemoryEvent).filter(
             MemoryEvent.user_id == user_id,
@@ -336,3 +322,11 @@ def parse_delay_seconds(text: str) -> int | None:
 
 def schedule_delayed_message(user_id: int, persona_id: int, content: str, delay_seconds: int) -> None:
     schedule_active_message(user_id, persona_id, content, delay_seconds)
+
+
+def build_reminder_message(text: str) -> str:
+    """Turn a user-issued reminder into the message sent when its task is due."""
+    content = _TIME_PATTERN.sub("", text, count=1)
+    content = _REMINDER_PATTERN.sub("", content, count=1)
+    content = content.strip(" ，。！？!：:")
+    return f"提醒你：{content}" if content else "提醒时间到了。"

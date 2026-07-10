@@ -7,7 +7,7 @@ import time
 from typing import Any
 
 from fastapi import APIRouter, Query, WebSocket, WebSocketDisconnect
-from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.config import RATE_LIMIT_CHAT_PER_MINUTE, RATE_LIMIT_WS_CONNECT_PER_MINUTE
 from app.database import SessionLocal
@@ -70,7 +70,6 @@ async def websocket_endpoint(
     except RuntimeError:
         return
 
-    db = SessionLocal()
     route_session_id = chat_session_id
     active_session_id = chat_session_id
     try:
@@ -102,7 +101,6 @@ async def websocket_endpoint(
                 received_epoch_ms,
             )
             new_session_id = await _handle_chat_message(
-                db,
                 websocket,
                 user_id,
                 route_session_id,
@@ -135,11 +133,9 @@ async def websocket_endpoint(
             pass
     finally:
         manager.disconnect(user_id, active_session_id, websocket)
-        db.close()
 
 
 async def _handle_chat_message(
-    db: Session,
     websocket: WebSocket,
     user_id: int,
     chat_session_id: int,
@@ -167,27 +163,19 @@ async def _handle_chat_message(
         })
         return None
 
-    service = ChatService(db, user_id)
     try:
-        queue_payload, queued = service.build_queue_payload(ChatInput(
-            persona_id=persona_id,
-            session_id=payload_session_id if payload_session_id > 0 else None,
-            client_message_id=payload.get("client_message_id"),
-            message=content,
-            message_type=message_type,
-            media_url=str(media_url) if media_url else None,
-            persona_mode=bool(payload.get("persona_mode", True)),
-            roleplay_mode=bool(payload.get("roleplay_mode", False)),
-            provider=payload.get("provider"),
-            api_key=payload.get("api_key"),
-            api_endpoint=payload.get("api_endpoint"),
-            model=payload.get("model"),
-        ))
-        queue_payload["request_id"] = request_id
-        queue_payload["received_at_ms"] = received_epoch_ms
-        queue_payload["prepared_at_ms"] = epoch_ms()
-        queue_payload["enqueued_at_ms"] = epoch_ms()
-        queue_id = chat_queue_manager.enqueue_chat(queue_payload)
+        queue_payload, queued, queue_id = await run_in_threadpool(
+            _build_and_enqueue_chat_message,
+            user_id,
+            payload_session_id,
+            persona_id,
+            content,
+            message_type,
+            str(media_url) if media_url else None,
+            payload,
+            request_id,
+            received_epoch_ms,
+        )
     except ChatServiceError as exc:
         logger.warning(
             "ws_chat_service_error user_id=%s session_id=%s persona_id=%s code=%s detail=%s",
@@ -230,6 +218,45 @@ async def _handle_chat_message(
     )
 
     return queued.session_id
+
+
+def _build_and_enqueue_chat_message(
+    user_id: int,
+    payload_session_id: int,
+    persona_id: int,
+    content: str,
+    message_type: str,
+    media_url: str | None,
+    payload: dict[str, Any],
+    request_id: str,
+    received_epoch_ms: int,
+) -> tuple[dict[str, Any], Any, str]:
+    set_request_id(request_id)
+    db = SessionLocal()
+    try:
+        service = ChatService(db, user_id)
+        queue_payload, queued = service.build_queue_payload(ChatInput(
+            persona_id=persona_id,
+            session_id=payload_session_id if payload_session_id > 0 else None,
+            client_message_id=payload.get("client_message_id"),
+            message=content,
+            message_type=message_type,
+            media_url=media_url,
+            persona_mode=bool(payload.get("persona_mode", True)),
+            roleplay_mode=bool(payload.get("roleplay_mode", False)),
+            provider=payload.get("provider"),
+            api_key=payload.get("api_key"),
+            api_endpoint=payload.get("api_endpoint"),
+            model=payload.get("model"),
+        ))
+        queue_payload["request_id"] = request_id
+        queue_payload["received_at_ms"] = received_epoch_ms
+        queue_payload["prepared_at_ms"] = epoch_ms()
+        queue_payload["enqueued_at_ms"] = epoch_ms()
+        queue_id = chat_queue_manager.enqueue_chat(queue_payload)
+        return queue_payload, queued, queue_id
+    finally:
+        db.close()
 
 
 def _hit_limit(key_prefix: str, limit: int) -> bool:

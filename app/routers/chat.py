@@ -16,6 +16,7 @@ from app.schemas import (
     TransferAcceptResponse,
 )
 from app.services.chat_service import ChatService
+from app.managers.connection_manager import push_transfer_update_nowait
 from app.chat.types import ChatInput, ChatServiceError
 from app.utils.auth import get_current_user
 
@@ -222,9 +223,10 @@ def accept_transfer(
     """确认收取 AI 发来的模拟转账。"""
     service = ChatService(db, user_id)
     try:
-        accepted_message_id, content = service.accept_transfer(message_id)
+        accepted_message_id, session_id, content = service.accept_transfer(message_id)
     except ChatServiceError as exc:
         raise HTTPException(exc.status_code, exc.detail) from exc
+    push_transfer_update_nowait(user_id, session_id, accepted_message_id, content)
     return TransferAcceptResponse(message_id=accepted_message_id, content=content)
 
 

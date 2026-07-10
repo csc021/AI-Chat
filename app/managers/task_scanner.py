@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import os
 
 
 class TaskScanner:
@@ -40,5 +41,4 @@ class TaskScanner:
                 print(f"[task-scanner] error: {exc}")
 
 
-scanner = TaskScanner(interval_seconds=15)
-
+scanner = TaskScanner(interval_seconds=max(1, int(os.getenv("SCHEDULED_TASK_SCAN_SECONDS", "1"))))

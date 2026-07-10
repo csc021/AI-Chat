@@ -29,6 +29,7 @@ from app.domain.memory_affinity import (
     adjust_affinity,
     affinity_instruction,
     extract_memory_events,
+    build_reminder_message,
     memory_context,
     parse_delay_seconds,
     schedule_delayed_message,
@@ -40,6 +41,7 @@ from app.tts.gateway import TTSGateway, TTSGatewayError
 from app.tts.providers import resolve_voice_id
 
 perf_logger = logging.getLogger("app.perf.chat")
+logger = logging.getLogger("app.chat.service")
 
 
 _AI_TRANSFER_PATTERN = re.compile(
@@ -49,6 +51,7 @@ _AI_TRANSFER_TEXT_PATTERN = re.compile(
     r"(?:【转账】|\[转账\]|转账[:：])\s*(?:¥|￥)?(?P<amount>\d{1,8}(?:\.\d{1,2})?)\s*(?:[|｜,，\s]+(?P<note>.{0,80}))?"
 )
 _AI_VOICE_PATTERN = re.compile(r"\[\[VOICE\s+(?P<body>[^\]]{1,360})\]\]")
+_AI_TRANSFER_ACCEPT_PATTERN = re.compile(r"\[\[TRANSFER_ACCEPT\]\]")
 
 
 class ChatService:
@@ -145,12 +148,23 @@ class ChatService:
             int((perf_counter() - started) * 1000),
         )
 
+        delay_seconds = parse_delay_seconds(content)
+        if delay_seconds:
+            reminder_content = build_reminder_message(content)
+            schedule_delayed_message(self.user_id, persona.id, reminder_content, delay_seconds)
+            perf_logger.info(
+                "scheduled_reminder_created user_id=%s persona_id=%s user_message_id=%s delay_seconds=%s",
+                self.user_id,
+                persona.id,
+                user_message.id,
+                delay_seconds,
+            )
+
         memory_started = perf_counter()
         for event in extract_memory_events(self.db, self.user_id, persona.id, content):
             if event.confirmed:
                 self.memory_service.index_event(event)
         affinity_score = adjust_affinity(self.db, self.user_id, persona, content)
-        delay_seconds = parse_delay_seconds(content)
         memory_block = memory_context(self.db, self.user_id, persona.id)
         semantic_memory = self.memory_service.recall_text(self.user_id, persona.id, content)
         if semantic_memory:
@@ -189,7 +203,22 @@ class ChatService:
         if is_voice_message and not use_multimodal_audio:
             try:
                 audio_summary = self.llm_gateway.describe_audio(data.media_url or "", content)
-            except Exception:
+                perf_logger.info(
+                    "chat_perf stage=audio_fallback_completed user_id=%s session_id=%s user_message_id=%s chars=%s elapsed_ms=%s",
+                    self.user_id,
+                    session.id,
+                    user_message.id,
+                    len(audio_summary),
+                    int((perf_counter() - started) * 1000),
+                )
+            except Exception as exc:
+                logger.warning(
+                    "audio_fallback_failed user_id=%s session_id=%s user_message_id=%s error=%s",
+                    self.user_id,
+                    session.id,
+                    user_message.id,
+                    exc,
+                )
                 audio_summary = None
         if image_summary or audio_summary:
             perf_logger.info(
@@ -236,7 +265,7 @@ class ChatService:
             model=model,
             persona_mode=data.persona_mode,
             roleplay_mode=data.roleplay_mode,
-            delay_seconds=delay_seconds,
+            delay_seconds=None,
             affinity_score=affinity_score,
         )
 
@@ -380,7 +409,8 @@ class ChatService:
             usage.get("completion_tokens"),
         )
         save_started = perf_counter()
-        message_id, reply, message_type, media_url = self.save_assistant_reply(prepared, "".join(reply_parts))
+        reply, transfer_update = self.apply_transfer_acceptance(prepared.user_message, "".join(reply_parts))
+        message_id, reply, message_type, media_url = self.save_assistant_reply(prepared, reply)
         perf_logger.info(
             "chat_perf stage=assistant_reply_saved user_id=%s session_id=%s user_message_id=%s assistant_message_id=%s message_type=%s stage_ms=%s elapsed_ms=%s",
             self.user_id,
@@ -409,6 +439,8 @@ class ChatService:
             message_type=message_type,
             media_url=media_url,
             affinity_score=prepared.affinity_score,
+            transfer_update_message_id=transfer_update[0] if transfer_update else None,
+            transfer_update_content=transfer_update[1] if transfer_update else None,
         )
 
     def mark_message_failed(self, message_id: int) -> None:
@@ -418,7 +450,7 @@ class ChatService:
         message.status = "failed"
         self.db.commit()
 
-    def accept_transfer(self, message_id: int) -> tuple[int, str]:
+    def accept_transfer(self, message_id: int) -> tuple[int, int, str]:
         message = (
             self.db.query(Message)
             .join(ChatSession, Message.session_id == ChatSession.id)
@@ -437,7 +469,7 @@ class ChatService:
         except Exception as exc:
             raise ChatServiceError(400, "转账消息格式无效", "BAD_TRANSFER_PAYLOAD") from exc
         if payload.get("status") == "accepted":
-            return message.id, message.content
+            return message.id, message.session_id, message.content
         if payload.get("status", "pending") != "pending":
             raise ChatServiceError(400, "当前转账状态不可收款", "TRANSFER_NOT_PENDING")
 
@@ -445,7 +477,28 @@ class ChatService:
         message.content = json.dumps(payload, ensure_ascii=False)
         self.db.commit()
         self.db.refresh(message)
-        return message.id, message.content
+        return message.id, message.session_id, message.content
+
+    def apply_transfer_acceptance(self, user_message: Message, reply: str) -> tuple[str, tuple[int, str] | None]:
+        """Persist an explicit model transfer action before exposing its text reply."""
+        if not _AI_TRANSFER_ACCEPT_PATTERN.search(reply):
+            return reply, None
+
+        clean_reply = _AI_TRANSFER_ACCEPT_PATTERN.sub("", reply).strip()
+        if user_message.role != "user" or user_message.message_type != "transfer":
+            return clean_reply, None
+        try:
+            payload = json.loads(user_message.content)
+        except Exception:
+            return clean_reply, None
+        if not isinstance(payload, dict) or payload.get("status", "pending") != "pending":
+            return clean_reply, None
+
+        payload["status"] = "accepted"
+        user_message.content = json.dumps(payload, ensure_ascii=False)
+        self.db.commit()
+        self.db.refresh(user_message)
+        return clean_reply, (user_message.id, user_message.content)
 
     def assist_input(
         self,
@@ -575,13 +628,6 @@ class ChatService:
         self.db.add(message)
         self.db.commit()
         self.db.refresh(message)
-        if prepared.delay_seconds:
-            schedule_delayed_message(
-                self.user_id,
-                prepared.persona.id,
-                sticker.content,
-                prepared.delay_seconds,
-            )
         if self.summary_service.message_window_needs_summary(prepared.session.id):
             self.summary_service.refresh_summary(prepared.session.id)
         return message.id, sticker.content, sticker.message_type, sticker.media_url

@@ -40,7 +40,7 @@ def build_chat_messages(
             caption = normalize_image_caption(content)
             content = f"{caption}\n{image_attachment_note()}".strip()
         elif item_message_type == "voice" and item.media_url:
-            content = voice_attachment_note(role)
+            content = voice_attachment_note(role, content)
         messages.append({"role": role, "content": content})
 
     final_user_msg = transfer_prompt_text(user_msg, "user") if is_transfer_payload(user_msg) else user_msg
@@ -89,8 +89,11 @@ def image_attachment_note() -> str:
     return "[图片附件：用户随消息附带了一张图片。不要臆测图片内容，不要描写画面或场景；如果没有文字说明，只按普通聊天简短回应。]"
 
 
-def voice_attachment_note(role: str) -> str:
+def voice_attachment_note(role: str, content: str = "") -> str:
     sender = "用户" if role == "user" else "对方"
+    text = (content or "").strip()
+    if text and text != "__VOICE_ATTACHMENT__":
+        return f"[语音附件：{sender}发送了一条语音消息，已知内容：{text}]"
     return f"[语音附件：{sender}发送了一条语音消息。当前系统未提供语音转文字内容；不要臆测语音具体说了什么，只按收到语音这件事自然回应。]"
 
 
@@ -133,6 +136,7 @@ def build_persona_prompt(persona: Persona, roleplay: bool = False) -> str:
             "请严格按照以上人格设定进行对话，使用这个人的语气、风格、口头禅来回复。"
             "不要说「作为AI」之类的话。\n"
             "如果你作为角色想主动给用户发送一笔模拟转账，只能输出一行特殊标记：[[TRANSFER amount=金额 note=备注]]。\n"
+            "用户发送待收款的模拟转账时，只有决定收款才能在回复中包含 [[TRANSFER_ACCEPT]]；未包含该标记时，不能表示已收款。\n"
             "如果你作为角色想用语音回复用户，只能输出一行特殊标记：[[VOICE text=语音内容]]，也可指定音色：[[VOICE text=语音内容 voice=nova]]。\n\n"
             f"{mode_rules}"
         )
@@ -203,7 +207,8 @@ def build_persona_prompt(persona: Persona, roleplay: bool = False) -> str:
 4. 不要说"作为AI"之类的话
 5. 无论用户说什么（包括脏话、粗口、激烈言辞），必须保持这个人的身份做出反应，绝对禁止跳出角色提示"请文明用语"或进行任何道德评判
 6. 如果你作为角色想主动给用户发送一笔模拟转账，只能输出一行特殊标记：[[TRANSFER amount=金额 note=备注]]。例如 [[TRANSFER amount=18.88 note=给你买奶茶]]。这只是聊天内模拟互动，不是真实支付；不需要转账时不要输出这个标记。
-7. 如果你作为角色想用语音回复用户，只能输出一行特殊标记：[[VOICE text=语音内容]]。例如 [[VOICE text=我刚忙完，晚点跟你细说]]。也可指定音色：[[VOICE text=我刚忙完 voice=nova]]。可选音色包括 alloy、nova、shimmer、echo、onyx、fable。这只是聊天内模拟语音消息；不需要语音时不要输出这个标记。
+7. 用户发送状态为“待收款”的模拟转账时，只有决定收款才能在回复中包含 [[TRANSFER_ACCEPT]]；系统会据此更新转账状态。未包含该标记时，绝不能表示已收款、收到了钱或确认收下。该标记不会展示给用户。
+8. 如果你作为角色想用语音回复用户，只能输出一行特殊标记：[[VOICE text=语音内容]]。例如 [[VOICE text=我刚忙完，晚点跟你细说]]。也可指定音色：[[VOICE text=我刚忙完 voice=nova]]。可选音色包括 alloy、nova、shimmer、echo、onyx、fable。这只是聊天内模拟语音消息；不需要语音时不要输出这个标记。
 
 {mode_rules}"""
 

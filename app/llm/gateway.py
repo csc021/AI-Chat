@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+import base64
+from io import BytesIO
 import os
 from time import perf_counter
 from typing import Any
+from urllib.parse import urlparse
 
+import httpx
 from openai import APIConnectionError, APIStatusError, APITimeoutError, AuthenticationError, OpenAI, RateLimitError
 
 from app.managers.api_pool_manager import api_pool_manager
@@ -17,6 +21,7 @@ VISION_MODEL_MARKERS = (
     "gpt-4.1",
     "vision",
     "glm-4v",
+    "glm-4.6v",
     "qwen-vl",
     "qwen2.5-vl",
     "claude-3",
@@ -143,11 +148,7 @@ class LLMGateway:
         return self._vision_support_cache[key]
 
     def describe_image(self, image_url: str, user_text: str = "") -> str:
-        fallback_provider = os.getenv("LLM_VISION_FALLBACK_PROVIDER") or self.fallback_provider
-        if fallback_provider == "zhipu":
-            return self._describe_image_with_zhipu(image_url, user_text)
-
-        provider, client, model = self.resolve_vision_fallback()
+        provider, client, model = self.resolve_multimodal_fallback("vision")
         prompt = (
             "请识别这张图片，并用中文输出一段客观简洁的图片内容描述。"
             "只描述能从图片中看到的内容，不要替用户或角色回复。"
@@ -169,10 +170,49 @@ class LLMGateway:
     def describe_audio(self, audio_url: str, user_text: str = "") -> str:
         if not audio_url:
             return ""
-        note = "用户发送了一条语音消息。"
-        if user_text.strip() and user_text.strip() != "__VOICE_ATTACHMENT__":
-            note += f"随语音附带的文字：{user_text.strip()}"
-        return note
+        provider, client, model = self.resolve_multimodal_fallback("audio")
+        try:
+            response = httpx.get(audio_url, timeout=self.timeout_seconds, follow_redirects=True)
+            response.raise_for_status()
+        except httpx.HTTPError as exc:
+            raise LLMGatewayError("AUDIO_DOWNLOAD_FAILED", f"语音文件下载失败: {exc}", provider) from exc
+
+        file_name = os.path.basename(urlparse(audio_url).path) or "voice.m4a"
+        mime_type = response.headers.get("content-type", "audio/mp4").split(";", 1)[0]
+        audio_file = BytesIO(response.content)
+        audio_file.name = file_name
+        if "omni" in model.lower():
+            audio_format = os.path.splitext(file_name)[1].lstrip(".").lower() or "wav"
+            prompt = "请将这段语音准确转写为中文文本。只输出转写内容，不要解释。"
+            if user_text.strip() and user_text.strip() != "__VOICE_ATTACHMENT__":
+                prompt += f"\n用户附带文字：{user_text.strip()}"
+            messages = [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {
+                        "type": "input_audio",
+                        "input_audio": {
+                            "data": base64.b64encode(response.content).decode("ascii"),
+                            "format": audio_format,
+                        },
+                    },
+                ],
+            }]
+            transcription, _ = self.chat(messages, provider=provider, client=client, model=model)
+            return transcription.strip()
+        try:
+            transcription = client.audio.transcriptions.create(
+                model=model,
+                file=(file_name, audio_file, mime_type),
+                response_format="text",
+            )
+        except Exception as exc:
+            raise self._normalize_error(exc, provider) from exc
+        return str(getattr(transcription, "text", transcription)).strip()
+
+    def resolve_audio_fallback(self) -> tuple[str, OpenAI, str]:
+        return self.resolve_multimodal_fallback("audio")
 
     def _describe_image_with_zhipu(self, image_url: str, user_text: str = "") -> str:
         try:
@@ -217,16 +257,32 @@ class LLMGateway:
         return str(message).strip()
 
     def resolve_vision_fallback(self) -> tuple[str, OpenAI, str]:
-        provider = os.getenv("LLM_VISION_FALLBACK_PROVIDER") or self.fallback_provider
-        model = os.getenv("LLM_VISION_FALLBACK_MODEL") or None
-        if provider == "custom":
-            api_key = os.getenv("LLM_VISION_FALLBACK_API_KEY", "")
-            base_url = os.getenv("LLM_VISION_FALLBACK_BASE_URL", "")
-            if not api_key or not base_url:
-                raise LLMGatewayError("VISION_FALLBACK_NOT_CONFIGURED", "视觉 fallback 自定义模型配置不完整", "custom")
-            return "custom", OpenAI(api_key=api_key, base_url=base_url, timeout=self.timeout_seconds), model or "custom-vision-model"
+        return self.resolve_multimodal_fallback("vision")
+
+    def resolve_multimodal_fallback(self, modality: str) -> tuple[str, OpenAI, str]:
+        """Resolve one shared API configuration for image and audio understanding."""
+        if modality not in {"vision", "audio"}:
+            raise ValueError(f"unsupported multimodal modality: {modality}")
+        legacy_prefix = "VISION" if modality == "vision" else "AUDIO"
+        model = (
+            os.getenv(f"LLM_MULTIMODAL_{modality.upper()}_MODEL")
+            or os.getenv(f"LLM_{legacy_prefix}_FALLBACK_MODEL")
+            or None
+        )
+        provider = (
+            os.getenv("LLM_MULTIMODAL_PROVIDER")
+            or os.getenv(f"LLM_{legacy_prefix}_FALLBACK_PROVIDER")
+            or self.fallback_provider
+        )
+        api_key = os.getenv("LLM_MULTIMODAL_API_KEY") or os.getenv(f"LLM_{legacy_prefix}_FALLBACK_API_KEY")
+        base_url = os.getenv("LLM_MULTIMODAL_BASE_URL") or os.getenv(f"LLM_{legacy_prefix}_FALLBACK_BASE_URL")
+        if provider == "qwen":
+            api_key = os.getenv("QWEN_API_KEY") or api_key
+            base_url = os.getenv("QWEN_BASE_URL") or base_url
+        if api_key and base_url:
+            return provider or "custom", OpenAI(api_key=api_key, base_url=base_url, timeout=self.timeout_seconds), model or "multimodal-model"
         if not provider:
-            raise LLMGatewayError("VISION_FALLBACK_NOT_CONFIGURED", "未配置视觉 fallback 模型", None)
+            raise LLMGatewayError("MULTIMODAL_FALLBACK_NOT_CONFIGURED", "未配置多模态 fallback 模型", None)
         resolved_provider, client, resolved_model = self.resolve_provider(provider, model=model)
         return resolved_provider, client, model or resolved_model
 

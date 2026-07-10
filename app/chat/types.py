@@ -49,6 +49,8 @@ class ChatResult:
     message_type: str
     media_url: str | None
     affinity_score: int | None
+    transfer_update_message_id: int | None = None
+    transfer_update_content: str | None = None
 
 
 @dataclass
@@ -66,4 +68,3 @@ class ChatServiceError(Exception):
         self.status_code = status_code
         self.detail = detail
         self.code = code
-

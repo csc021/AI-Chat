@@ -172,6 +172,22 @@ async def push_chat_result(
     })
 
 
+async def push_transfer_update(
+    user_id: int,
+    session_id: int,
+    message_id: int,
+    content: str,
+) -> int:
+    """Push the authoritative persisted transfer state to the client."""
+    return await manager.broadcast_to_user(user_id, {
+        "type": "transfer_updated",
+        "version": 1,
+        "session_id": session_id,
+        "message_id": message_id,
+        "content": content,
+    })
+
+
 def push_active_message_nowait(
     user_id: int,
     msg_id: int,
@@ -185,6 +201,20 @@ def push_active_message_nowait(
         event_type="active_message",
         user_id=user_id,
         message_id=msg_id,
+    )
+
+
+def push_transfer_update_nowait(
+    user_id: int,
+    session_id: int,
+    message_id: int,
+    content: str,
+) -> None:
+    _submit_push_coroutine(
+        push_transfer_update(user_id, session_id, message_id, content),
+        event_type="transfer_updated",
+        user_id=user_id,
+        message_id=message_id,
     )
 
 

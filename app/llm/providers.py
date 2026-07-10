@@ -15,10 +15,25 @@ PROVIDERS = {
         "base_url": os.getenv("ZHIPU_BASE_URL", "https://open.bigmodel.cn/api/paas/v4"),
         "model": os.getenv("ZHIPU_MODEL", "glm-4-flash"),
     },
+    "zhipu_multimodal": {
+        "api_key": os.getenv("ZHIPU_MULTIMODAL_API_KEY") or os.getenv("ZHIPU_API_KEY", ""),
+        "base_url": os.getenv("ZHIPU_MULTIMODAL_BASE_URL") or os.getenv("ZHIPU_BASE_URL", "https://open.bigmodel.cn/api/paas/v4"),
+        "model": os.getenv("ZHIPU_MULTIMODAL_MODEL", "glm-4.6v"),
+    },
     "deepseek": {
         "api_key": os.getenv("DEEPSEEK_API_KEY", ""),
         "base_url": os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1"),
         "model": os.getenv("DEEPSEEK_MODEL", "deepseek-chat"),
+    },
+    "qwen": {
+        "api_key": os.getenv("QWEN_API_KEY", ""),
+        "base_url": os.getenv("QWEN_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1"),
+        "model": os.getenv("QWEN_MODEL", "qwen-plus"),
+    },
+    "openai": {
+        "api_key": os.getenv("OPENAI_API_KEY", ""),
+        "base_url": os.getenv("OPENAI_BASE_URL", "https://api.example-relay.com"),
+        "model": os.getenv("OPENAI_MODEL", "gpt-5.5"),
     },
 }
 

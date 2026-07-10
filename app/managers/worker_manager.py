@@ -10,7 +10,7 @@ from typing import Any
 from app.config import LLM_WORKER_COUNT
 from app.database import SessionLocal
 from app.logging_utils import elapsed_ms, new_request_id, set_request_id
-from app.managers.connection_manager import push_chat_result_nowait
+from app.managers.connection_manager import push_chat_result_nowait, push_transfer_update_nowait
 from app.managers.queue_manager import chat_queue_manager
 from app.services.chat_service import ChatService
 from app.chat.types import ChatServiceError
@@ -101,6 +101,13 @@ class LLMWorkerManager:
                     affinity_score=result.affinity_score,
                     client_message_id=payload.get("client_message_id"),
                 )
+                if result.transfer_update_message_id and result.transfer_update_content:
+                    push_transfer_update_nowait(
+                        user_id=user_id,
+                        session_id=result.session_id,
+                        message_id=result.transfer_update_message_id,
+                        content=result.transfer_update_content,
+                    )
                 perf_logger.info(
                     "chat_perf stage=worker_push_submitted consumer=%s entry_id=%s user_id=%s session_id=%s message_id=%s total_ms=%s",
                     consumer,
