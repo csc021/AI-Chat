@@ -1,6 +1,6 @@
 # 数据库模型定义
 
-from sqlalchemy import Boolean, Column, Integer, String, Text, DateTime, ForeignKey, JSON
+from sqlalchemy import Boolean, Column, Integer, String, Text, DateTime, ForeignKey, JSON, Index, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import relationship
 from datetime import datetime, timezone
@@ -55,15 +55,51 @@ class ChatSession(Base):
 
 class Message(Base):
     __tablename__ = "messages"
+    __table_args__ = (
+        Index(
+            "uq_messages_user_client_message",
+            "user_id",
+            "client_message_id",
+            unique=True,
+            postgresql_where=text("role = 'user' AND client_message_id IS NOT NULL"),
+        ),
+        Index(
+            "ix_messages_queue_recovery",
+            "status",
+            "queue_id",
+            "updated_at",
+            postgresql_where=text("role = 'user'"),
+        ),
+    )
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     session_id = Column(Integer, ForeignKey("chat_sessions.id"), nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=True)
     role = Column(String(10), nullable=False, comment="user 或 ai")
     content = Column(Text, nullable=False)
     message_type = Column(String(20), nullable=False, default="text", comment="text 或 image")
     media_url = Column(String(500), nullable=True)
     client_message_id = Column(String(64), nullable=True, comment="客户端消息ID，用于重连防重")
-    status = Column(String(20), nullable=False, default="sent", comment="sending/sent/failed/cancelled")
+    request_id = Column(String(64), nullable=True, index=True)
+    request_fingerprint = Column(String(64), nullable=True)
+    queue_id = Column(String(64), nullable=True)
+    result_message_id = Column(Integer, ForeignKey("messages.id", ondelete="SET NULL"), nullable=True)
+    error_code = Column(String(64), nullable=True)
+    error_message = Column(Text, nullable=True)
+    provider = Column(String(50), nullable=True)
+    model = Column(String(100), nullable=True)
+    persona_mode = Column(Boolean, nullable=False, default=True)
+    roleplay_mode = Column(Boolean, nullable=False, default=False)
+    api_config_encrypted = Column(Text, nullable=True)
+    attempt_count = Column(Integer, nullable=False, default=0)
+    processing_started_at = Column(DateTime, nullable=True)
+    processing_token = Column(String(64), nullable=True)
+    finished_at = Column(DateTime, nullable=True)
+    media_analysis_text = Column(Text, nullable=True)
+    media_analysis_status = Column(String(20), nullable=True)
+    media_analysis_provider = Column(String(50), nullable=True)
+    media_analysis_model = Column(String(100), nullable=True)
+    status = Column(String(20), nullable=False, default="sent", comment="queued/generating/sent/failed")
     token_count = Column(Integer, nullable=True)
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
     updated_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))

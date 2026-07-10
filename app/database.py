@@ -10,7 +10,7 @@ load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
 DATABASE_URL = os.getenv(
     "DATABASE_URL",
-    "postgresql+psycopg2://postgres:Csc%40123123@localhost:5432/ai_chat",
+    "postgresql+psycopg2://postgres@localhost:5432/ai_chat",
 )
 
 if make_url(DATABASE_URL).get_backend_name() == "mysql":

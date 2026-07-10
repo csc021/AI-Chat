@@ -14,6 +14,9 @@ SMTP_USE_SSL = os.getenv("SMTP_USE_SSL", "false").lower() in {"1", "true", "yes"
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 REDIS_MAX_CONNECTIONS = int(os.getenv("REDIS_MAX_CONNECTIONS", "100"))
+REDIS_ALLOW_MEMORY_FALLBACK = os.getenv(
+    "REDIS_ALLOW_MEMORY_FALLBACK", "false"
+).lower() in {"1", "true", "yes"}
 
 WS_HEARTBEAT_SECONDS = int(os.getenv("WS_HEARTBEAT_SECONDS", "30"))
 WS_MAX_CONNECTIONS_PER_USER = int(os.getenv("WS_MAX_CONNECTIONS_PER_USER", "100"))
@@ -31,10 +34,36 @@ LLM_WORKER_COUNT = int(os.getenv("LLM_WORKER_COUNT", "5"))
 LLM_QUEUE_STREAM = os.getenv("LLM_QUEUE_STREAM", "llm:chat:stream")
 LLM_QUEUE_GROUP = os.getenv("LLM_QUEUE_GROUP", "llm-chat-workers")
 LLM_WORKER_BLOCK_MS = int(os.getenv("LLM_WORKER_BLOCK_MS", "5000"))
+LLM_QUEUE_VISIBILITY_TIMEOUT_SECONDS = int(os.getenv("LLM_QUEUE_VISIBILITY_TIMEOUT_SECONDS", "120"))
+LLM_QUEUE_MAX_ATTEMPTS = int(os.getenv("LLM_QUEUE_MAX_ATTEMPTS", "3"))
+LLM_QUEUE_DLQ_STREAM = os.getenv("LLM_QUEUE_DLQ_STREAM", "llm:chat:dead-letter")
+LLM_QUEUE_RECOVERY_INTERVAL_SECONDS = int(os.getenv("LLM_QUEUE_RECOVERY_INTERVAL_SECONDS", "15"))
+LLM_QUEUE_ORPHAN_AGE_SECONDS = int(os.getenv("LLM_QUEUE_ORPHAN_AGE_SECONDS", "30"))
+LLM_QUEUE_ORPHAN_BATCH_SIZE = int(os.getenv("LLM_QUEUE_ORPHAN_BATCH_SIZE", "50"))
+LLM_QUEUE_DEDUPE_TTL_SECONDS = int(os.getenv("LLM_QUEUE_DEDUPE_TTL_SECONDS", "86400"))
+ALLOW_INSECURE_CUSTOM_API_ENDPOINTS = os.getenv(
+    "ALLOW_INSECURE_CUSTOM_API_ENDPOINTS", "false"
+).lower() in {"1", "true", "yes"}
+ALLOW_PRIVATE_CUSTOM_API_ENDPOINTS = os.getenv(
+    "ALLOW_PRIVATE_CUSTOM_API_ENDPOINTS", "false"
+).lower() in {"1", "true", "yes"}
+
+MEDIA_UPLOAD_CHUNK_SIZE = int(os.getenv("MEDIA_UPLOAD_CHUNK_SIZE", str(1024 * 1024)))
+MEDIA_MAX_IMAGE_BYTES = int(os.getenv("MEDIA_MAX_IMAGE_BYTES", str(8 * 1024 * 1024)))
+MEDIA_MAX_IMAGE_PIXELS = int(os.getenv("MEDIA_MAX_IMAGE_PIXELS", "25000000"))
+MEDIA_MAX_AUDIO_BYTES = int(os.getenv("MEDIA_MAX_AUDIO_BYTES", str(16 * 1024 * 1024)))
+MEDIA_MAX_AUDIO_DURATION_SECONDS = float(os.getenv("MEDIA_MAX_AUDIO_DURATION_SECONDS", "300"))
+MEDIA_FFPROBE_BINARY = os.getenv("MEDIA_FFPROBE_BINARY", "ffprobe")
+MEDIA_FFPROBE_TIMEOUT_SECONDS = float(os.getenv("MEDIA_FFPROBE_TIMEOUT_SECONDS", "10"))
 
 IMAGE_API_KEY = os.getenv("IMAGE_API_KEY", "")
 IMAGE_BASE_URL = os.getenv("IMAGE_BASE_URL", "https://api.openai.com/v1")
 IMAGE_MODEL = os.getenv("IMAGE_MODEL", "")
+IMAGE_TIMEOUT_SECONDS = float(os.getenv("IMAGE_TIMEOUT_SECONDS", "90"))
+IMAGE_MAX_PROMPT_CHARS = int(os.getenv("IMAGE_MAX_PROMPT_CHARS", "1000"))
+IMAGE_MAX_OUTPUT_BYTES = int(os.getenv("IMAGE_MAX_OUTPUT_BYTES", str(20 * 1024 * 1024)))
+IMAGE_MAX_OUTPUT_PIXELS = int(os.getenv("IMAGE_MAX_OUTPUT_PIXELS", "40000000"))
+IMAGE_RATE_LIMIT_PER_MINUTE = int(os.getenv("IMAGE_RATE_LIMIT_PER_MINUTE", "3"))
 
 TTS_PROVIDER = os.getenv("TTS_PROVIDER", "openai")
 TTS_API_KEY = os.getenv("TTS_API_KEY", "")
@@ -42,3 +71,5 @@ TTS_BASE_URL = os.getenv("TTS_BASE_URL", "https://api.openai.com/v1")
 TTS_MODEL = os.getenv("TTS_MODEL", "tts-1")
 TTS_DEFAULT_VOICE = os.getenv("TTS_DEFAULT_VOICE", "alloy")
 TTS_ENABLED = os.getenv("TTS_ENABLED", "false").lower() in {"1", "true", "yes"}
+TTS_TIMEOUT_SECONDS = float(os.getenv("TTS_TIMEOUT_SECONDS", "60"))
+TTS_MAX_TEXT_CHARS = int(os.getenv("TTS_MAX_TEXT_CHARS", "240"))

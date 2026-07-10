@@ -3,17 +3,31 @@
 from __future__ import annotations
 
 import json
+import hmac
 import logging
+import os
 import re
+from datetime import timedelta
+from pathlib import Path
 from time import perf_counter
 from typing import Any
+from uuid import UUID, uuid4
 
+from sqlalchemy import and_, or_
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.config import LLM_QUEUE_VISIBILITY_TIMEOUT_SECONDS
 from app.models.models import ChatSession, Message, Persona
+from app.chat.job_state import fail_job, get_job_by_client_message_id, utcnow
 from app.chat.llm_log import log_llm_request
 from app.chat.queue_payload import build_chat_queue_payload
 from app.chat.reply_cleaner import clean_chat_mode_reply
+from app.chat.request_fingerprint import (
+    build_request_fingerprint,
+    fingerprints_match,
+    normalized_config_values,
+)
 from app.chat.types import (
     ChatInput,
     ChatResult,
@@ -23,8 +37,18 @@ from app.chat.types import (
 )
 from app.managers.concurrency import LLMConcurrencyError, acquire_llm_slot
 from app.services.conversation_summary import ConversationSummaryService
+from app.domain.assistant_action import (
+    AssistantAction,
+    AssistantActionError,
+    AssistantActionKind,
+    detect_requested_action,
+    parse_assistant_action,
+)
 from app.domain.content_filter import filter_content
+from app.image.gateway import ImageGateway, ImageGatewayError
+from app.infra.chat_media import ChatMediaError, resolve_chat_media
 from app.llm.gateway import LLMGateway, LLMGatewayError
+from app.logging_utils import get_request_id, new_request_id
 from app.domain.memory_affinity import (
     adjust_affinity,
     affinity_instruction,
@@ -39,6 +63,11 @@ from app.domain.prompt_engine import build_chat_messages
 from app.domain.sticker_service import resolve_sticker_reply
 from app.tts.gateway import TTSGateway, TTSGatewayError
 from app.tts.providers import resolve_voice_id
+from app.utils.credential_envelope import (
+    CredentialEnvelopeError,
+    decrypt_api_config,
+    encrypt_api_config,
+)
 
 perf_logger = logging.getLogger("app.perf.chat")
 logger = logging.getLogger("app.chat.service")
@@ -60,16 +89,57 @@ class ChatService:
         self.user_id = user_id
         self.llm_gateway = LLMGateway()
         self.tts_gateway = TTSGateway()
+        self.image_gateway = ImageGateway()
         self.memory_service = MemoryService(db)
         self.summary_service = ConversationSummaryService(db)
+        self.processing_token: str | None = None
 
     def prepare_user_message(self, data: ChatInput) -> PreparedChat:
         started = perf_counter()
         content = data.message.strip()
+        client_message_id = self._normalize_client_message_id(data.client_message_id)
+        data.client_message_id = client_message_id
+        request_id = (data.request_id or get_request_id() or new_request_id()).strip()
+        if request_id == "-":
+            request_id = new_request_id()
+        data.request_id = request_id
+
+        if data.message_type not in {"text", "image", "voice", "transfer"}:
+            raise ChatServiceError(400, "不支持的消息类型", "BAD_MESSAGE_TYPE")
         is_image_message = data.message_type == "image" and bool(data.media_url)
         is_voice_message = data.message_type == "voice" and bool(data.media_url)
         if not content and not is_image_message and not is_voice_message:
             raise ChatServiceError(400, "消息内容不能为空", "EMPTY_MESSAGE")
+        request_fingerprint = build_request_fingerprint(data, content)
+
+        existing = get_job_by_client_message_id(self.db, self.user_id, client_message_id)
+        if existing is not None:
+            return self._duplicate_prepared(existing, data, content, request_fingerprint)
+
+        try:
+            provider, client, model = self.llm_gateway.resolve_provider(
+                data.provider,
+                data.api_key,
+                data.api_endpoint,
+                data.model,
+            )
+        except LLMGatewayError as exc:
+            raise ChatServiceError(400, exc.message, exc.code) from exc
+        try:
+            api_config_encrypted = encrypt_api_config(
+                provider=provider,
+                api_key=data.api_key,
+                endpoint=data.api_endpoint,
+                model=model,
+            )
+        except CredentialEnvelopeError as exc:
+            raise ChatServiceError(400, str(exc), "LLM_AUTH_FAILED") from exc
+
+        if is_image_message or is_voice_message:
+            try:
+                resolve_chat_media(self.user_id, data.message_type, data.media_url or "")
+            except ChatMediaError as exc:
+                raise ChatServiceError(400, exc.message, exc.code) from exc
 
         persona = (
             self.db.query(Persona)
@@ -103,8 +173,7 @@ class ChatService:
                 title=self._session_title(content, data.message_type),
             )
             self.db.add(session)
-            self.db.commit()
-            self.db.refresh(session)
+            self.db.flush()
             session_created = True
         perf_logger.info(
             "chat_perf stage=session_ready user_id=%s session_id=%s session_created=%s elapsed_ms=%s",
@@ -114,32 +183,33 @@ class ChatService:
             int((perf_counter() - started) * 1000),
         )
 
-        history = (
-            self.db.query(Message)
-            .filter(Message.session_id == session.id)
-            .order_by(Message.created_at, Message.id)
-            .all()
-        )
-        perf_logger.info(
-            "chat_perf stage=history_loaded user_id=%s session_id=%s history_count=%s elapsed_ms=%s",
-            self.user_id,
-            session.id,
-            len(history),
-            int((perf_counter() - started) * 1000),
-        )
-
         user_message = Message(
             session_id=session.id,
+            user_id=self.user_id,
             role="user",
             content=content,
             message_type=data.message_type,
             media_url=data.media_url,
-            client_message_id=data.client_message_id,
-            status="sent",
+            client_message_id=client_message_id,
+            request_id=request_id,
+            request_fingerprint=request_fingerprint,
+            provider=provider,
+            model=model,
+            api_config_encrypted=api_config_encrypted,
+            persona_mode=data.persona_mode,
+            roleplay_mode=data.roleplay_mode,
+            status="queued",
         )
         self.db.add(user_message)
-        self.db.commit()
-        self.db.refresh(user_message)
+        try:
+            self.db.commit()
+            self.db.refresh(user_message)
+        except IntegrityError as exc:
+            self.db.rollback()
+            existing = get_job_by_client_message_id(self.db, self.user_id, client_message_id)
+            if existing is not None:
+                return self._duplicate_prepared(existing, data, content, request_fingerprint)
+            raise ChatServiceError(409, "消息请求重复", "CLIENT_MESSAGE_ID_CONFLICT") from exc
         perf_logger.info(
             "chat_perf stage=user_message_saved user_id=%s session_id=%s user_message_id=%s elapsed_ms=%s",
             self.user_id,
@@ -148,132 +218,25 @@ class ChatService:
             int((perf_counter() - started) * 1000),
         )
 
-        delay_seconds = parse_delay_seconds(content)
-        if delay_seconds:
-            reminder_content = build_reminder_message(content)
-            schedule_delayed_message(self.user_id, persona.id, reminder_content, delay_seconds)
-            perf_logger.info(
-                "scheduled_reminder_created user_id=%s persona_id=%s user_message_id=%s delay_seconds=%s",
-                self.user_id,
-                persona.id,
-                user_message.id,
-                delay_seconds,
-            )
-
-        memory_started = perf_counter()
-        for event in extract_memory_events(self.db, self.user_id, persona.id, content):
-            if event.confirmed:
-                self.memory_service.index_event(event)
-        affinity_score = adjust_affinity(self.db, self.user_id, persona, content)
-        memory_block = memory_context(self.db, self.user_id, persona.id)
-        semantic_memory = self.memory_service.recall_text(self.user_id, persona.id, content)
-        if semantic_memory:
-            memory_block += "\n【语义记忆】\n" + semantic_memory
-        summary_block = self.summary_service.latest_summary_text(session.id)
-        perf_logger.info(
-            "chat_perf stage=memory_context_ready user_id=%s session_id=%s user_message_id=%s stage_ms=%s elapsed_ms=%s memory_chars=%s summary_chars=%s",
-            self.user_id,
-            session.id,
-            user_message.id,
-            int((perf_counter() - memory_started) * 1000),
-            int((perf_counter() - started) * 1000),
-            len(memory_block),
-            len(summary_block),
-        )
-        provider, client, model = self.llm_gateway.resolve_provider(
-            data.provider,
-            data.api_key,
-            data.api_endpoint,
-            data.model,
-        )
-        use_multimodal_image = is_image_message and self.llm_gateway.supports_vision(provider, model)
-        use_multimodal_audio = is_voice_message and self.llm_gateway.supports_audio(provider, model)
-        image_summary = None
-        audio_summary = None
-        if is_image_message and not use_multimodal_image:
-            try:
-                with acquire_llm_slot(self.user_id):
-                    image_summary = self.llm_gateway.describe_image(data.media_url or "", content)
-            except LLMConcurrencyError:
-                image_summary = None
-            except LLMGatewayError:
-                image_summary = None
-            except Exception:
-                image_summary = None
-        if is_voice_message and not use_multimodal_audio:
-            try:
-                audio_summary = self.llm_gateway.describe_audio(data.media_url or "", content)
-                perf_logger.info(
-                    "chat_perf stage=audio_fallback_completed user_id=%s session_id=%s user_message_id=%s chars=%s elapsed_ms=%s",
-                    self.user_id,
-                    session.id,
-                    user_message.id,
-                    len(audio_summary),
-                    int((perf_counter() - started) * 1000),
-                )
-            except Exception as exc:
-                logger.warning(
-                    "audio_fallback_failed user_id=%s session_id=%s user_message_id=%s error=%s",
-                    self.user_id,
-                    session.id,
-                    user_message.id,
-                    exc,
-                )
-                audio_summary = None
-        if image_summary or audio_summary:
-            perf_logger.info(
-                "chat_perf stage=media_summary_ready user_id=%s session_id=%s user_message_id=%s message_type=%s elapsed_ms=%s",
-                self.user_id,
-                session.id,
-                user_message.id,
-                data.message_type,
-                int((perf_counter() - started) * 1000),
-            )
-        llm_messages = build_chat_messages(
-            persona=persona,
-            history=history,
-            user_msg=content,
-            memory_block=memory_block,
-            affinity_block=affinity_instruction(affinity_score),
-            summary_block=summary_block,
-            media_url=data.media_url,
-            message_type=data.message_type,
-            image_summary=image_summary,
-            audio_summary=audio_summary,
-            use_multimodal_image=use_multimodal_image,
-            use_multimodal_audio=use_multimodal_audio,
-            roleplay=data.roleplay_mode,
-        )
-        perf_logger.info(
-            "chat_perf stage=prompt_built user_id=%s session_id=%s user_message_id=%s provider=%s model=%s message_count=%s elapsed_ms=%s streaming=false ttft_ms=null",
-            self.user_id,
-            session.id,
-            user_message.id,
-            provider,
-            model,
-            len(llm_messages),
-            int((perf_counter() - started) * 1000),
-        )
         return PreparedChat(
             session=session,
             session_created=session_created,
             persona=persona,
             user_message=user_message,
-            llm_messages=llm_messages,
+            llm_messages=[],
             provider=provider,
             client=client,
             model=model,
             persona_mode=data.persona_mode,
             roleplay_mode=data.roleplay_mode,
-            delay_seconds=None,
-            affinity_score=affinity_score,
+            delay_seconds=parse_delay_seconds(content),
+            affinity_score=None,
+            request_id=request_id,
         )
 
     def build_queue_payload(self, data: ChatInput) -> tuple[dict[str, Any], QueuedChatResult]:
         started = perf_counter()
         prepared = self.prepare_user_message(data)
-        prepared.user_message.status = "queued"
-        self.db.commit()
         perf_logger.info(
             "chat_perf stage=queue_payload_built user_id=%s session_id=%s user_message_id=%s elapsed_ms=%s",
             self.user_id,
@@ -283,8 +246,130 @@ class ChatService:
         )
         return build_chat_queue_payload(self.user_id, data, prepared)
 
+    @staticmethod
+    def _normalize_client_message_id(value: str | None) -> str:
+        if not value:
+            return str(uuid4())
+        try:
+            return str(UUID(str(value)))
+        except (TypeError, ValueError, AttributeError) as exc:
+            raise ChatServiceError(400, "client_message_id 必须是 UUID", "BAD_CLIENT_MESSAGE_ID") from exc
+
+    def _duplicate_prepared(
+        self,
+        job: Message,
+        data: ChatInput,
+        content: str,
+        request_fingerprint: str,
+    ) -> PreparedChat:
+        session = (
+            self.db.query(ChatSession)
+            .filter(ChatSession.id == job.session_id, ChatSession.user_id == self.user_id)
+            .first()
+        )
+        if session is None:
+            raise ChatServiceError(409, "重复请求关联的会话不存在", "CLIENT_MESSAGE_ID_CONFLICT")
+        explicit_provider_conflict = bool(
+            data.provider
+            and (data.provider.strip().lower() != (job.provider or "").strip().lower())
+        )
+        explicit_model_conflict = bool(
+            data.model and data.model.strip() != (job.model or "").strip()
+        )
+        fingerprint_conflict = bool(
+            job.request_fingerprint
+            and not fingerprints_match(job.request_fingerprint, request_fingerprint)
+        )
+        legacy_config_conflict = bool(
+            not job.request_fingerprint
+            and not self._legacy_duplicate_config_matches(job, data)
+        )
+        if (
+            session.persona_id != data.persona_id
+            or (data.session_id and data.session_id != session.id)
+            or not self._same_request_content(job, content)
+            or job.message_type != data.message_type
+            or (job.media_url or None) != (data.media_url or None)
+            or explicit_provider_conflict
+            or explicit_model_conflict
+            or fingerprint_conflict
+            or legacy_config_conflict
+        ):
+            raise ChatServiceError(409, "client_message_id 已用于其他消息", "CLIENT_MESSAGE_ID_CONFLICT")
+        persona = (
+            self.db.query(Persona)
+            .filter(Persona.id == session.persona_id, Persona.user_id == self.user_id)
+            .first()
+        )
+        if persona is None:
+            raise ChatServiceError(404, "人格角色不存在", "PERSONA_NOT_FOUND")
+        return PreparedChat(
+            session=session,
+            session_created=False,
+            persona=persona,
+            user_message=job,
+            llm_messages=[],
+            provider=job.provider or data.provider or "",
+            client=None,
+            model=job.model or data.model or "",
+            persona_mode=bool(getattr(job, "persona_mode", data.persona_mode)),
+            roleplay_mode=bool(getattr(job, "roleplay_mode", data.roleplay_mode)),
+            delay_seconds=parse_delay_seconds(content),
+            affinity_score=None,
+            request_id=job.request_id,
+            should_enqueue=job.status == "queued" and not job.queue_id,
+            duplicate=True,
+        )
+
+    @staticmethod
+    def _legacy_duplicate_config_matches(job: Message, data: ChatInput) -> bool:
+        effective_provider = (data.provider or job.provider or "").strip().lower()
+        if effective_provider != "custom":
+            return True
+        if not job.api_config_encrypted:
+            # Jobs created before fingerprints cannot be reconstructed after
+            # their terminal credential envelope has been cleared.
+            return True
+        if not data.api_key or not data.api_endpoint:
+            return False
+        try:
+            stored = decrypt_api_config(job.api_config_encrypted) or {}
+        except CredentialEnvelopeError:
+            return False
+        stored_values = normalized_config_values(
+            stored.get("provider"),
+            stored.get("model"),
+            stored.get("endpoint"),
+            stored.get("api_key"),
+        )
+        incoming_values = normalized_config_values(
+            effective_provider,
+            data.model or job.model,
+            data.api_endpoint,
+            data.api_key,
+        )
+        return all(
+            hmac.compare_digest(stored_value, incoming_value)
+            for stored_value, incoming_value in zip(stored_values, incoming_values)
+        )
+
+    @staticmethod
+    def _same_request_content(job: Message, content: str) -> bool:
+        if job.message_type != "transfer":
+            return job.content == content
+        try:
+            stored = json.loads(job.content)
+            incoming = json.loads(content)
+        except (TypeError, json.JSONDecodeError):
+            return job.content == content
+        if not isinstance(stored, dict) or not isinstance(incoming, dict):
+            return job.content == content
+        keys = ("transfer_id", "amount", "note")
+        return all(str(stored.get(key) or "") == str(incoming.get(key) or "") for key in keys)
+
     def complete_queued_message(self, payload: dict[str, Any]) -> ChatResult:
         started_total = perf_counter()
+        self.processing_token = None
         perf_logger.info(
             "chat_perf stage=worker_message_started user_id=%s session_id=%s user_message_id=%s client_message_id=%s queue_wait_ms=%s",
             self.user_id,
@@ -309,33 +394,53 @@ class ChatService:
             raise ChatServiceError(404, "人格角色不存在", "PERSONA_NOT_FOUND")
         user_message = (
             self.db.query(Message)
-            .filter(Message.id == int(payload["user_message_id"]), Message.session_id == session.id)
+            .filter(
+                Message.id == int(payload["user_message_id"]),
+                Message.session_id == session.id,
+                Message.user_id == self.user_id,
+                Message.role == "user",
+            )
             .first()
         )
         if not user_message:
             raise ChatServiceError(404, "用户消息不存在", "MESSAGE_NOT_FOUND")
+        if user_message.status in {"sent", "failed"}:
+            return self._terminal_result(user_message, persona)
 
-        user_message.status = "generating"
-        self.db.commit()
+        self._claim_job(user_message.id, payload)
+        user_message = self.db.query(Message).filter(Message.id == user_message.id).first()
+        if user_message is None:
+            raise ChatServiceError(404, "用户消息不存在", "MESSAGE_NOT_FOUND")
+
+        credentials: dict[str, Any] = {}
+        try:
+            credentials = decrypt_api_config(
+                user_message.api_config_encrypted or payload.get("api_config_encrypted")
+            ) or {}
+        except CredentialEnvelopeError as exc:
+            raise ChatServiceError(400, str(exc), "LLM_AUTH_FAILED") from exc
+        # Drain jobs created by the previous release; new jobs never place these
+        # plaintext fields in Redis.
+        if not credentials and payload.get("provider") == "custom":
+            credentials = {
+                "api_key": payload.get("api_key"),
+                "endpoint": payload.get("api_endpoint"),
+                "model": payload.get("model"),
+            }
         provider, client, model = self.llm_gateway.resolve_provider(
-            payload.get("provider"),
-            payload.get("api_key"),
-            payload.get("api_endpoint"),
-            payload.get("model"),
+            user_message.provider or payload.get("provider"),
+            credentials.get("api_key"),
+            credentials.get("endpoint"),
+            user_message.model or credentials.get("model") or payload.get("model"),
         )
-        prepared = PreparedChat(
+        prepared = self._build_worker_prepared(
+            payload=payload,
             session=session,
-            session_created=bool(payload.get("session_created")),
             persona=persona,
             user_message=user_message,
-            llm_messages=list(payload["llm_messages"]),
             provider=provider,
             client=client,
             model=model,
-            persona_mode=bool(payload.get("persona_mode", True)),
-            roleplay_mode=bool(payload.get("roleplay_mode", False)),
-            delay_seconds=payload.get("delay_seconds"),
-            affinity_score=payload.get("affinity_score"),
         )
         perf_logger.info(
             "chat_perf stage=worker_context_loaded user_id=%s session_id=%s user_message_id=%s elapsed_ms=%s",
@@ -368,6 +473,8 @@ class ChatService:
                     client=prepared.client,
                     model=prepared.model,
                 )
+            if not reply.strip():
+                raise LLMGatewayError("LLM_EMPTY_RESPONSE", "模型未返回有效内容", prepared.provider)
             reply_parts.append(clean_chat_mode_reply(reply, prepared))
             perf_logger.info(
                 "chat_perf stage=llm_request_completed user_id=%s session_id=%s user_message_id=%s provider=%s model=%s llm_latency_ms=%s elapsed_ms=%s prompt_tokens=%s completion_tokens=%s reply_chars=%s",
@@ -385,17 +492,14 @@ class ChatService:
         except LLMConcurrencyError as exc:
             status = "error"
             log_llm_request(self.db, self.user_id, prepared, status, int((perf_counter() - started) * 1000))
-            self.mark_message_failed(user_message.id)
             raise ChatServiceError(503, exc.message, exc.code) from exc
         except LLMGatewayError as exc:
             status = "error"
             log_llm_request(self.db, self.user_id, prepared, status, int((perf_counter() - started) * 1000))
-            self.mark_message_failed(user_message.id)
             raise ChatServiceError(502, exc.message, exc.code) from exc
         except Exception as exc:
             status = "error"
             log_llm_request(self.db, self.user_id, prepared, status, int((perf_counter() - started) * 1000))
-            self.mark_message_failed(user_message.id)
             raise ChatServiceError(502, f"LLM 调用失败: {exc}", "LLM_FAILED") from exc
 
         latency_ms = usage.get("latency_ms") or int((perf_counter() - started) * 1000)
@@ -411,6 +515,10 @@ class ChatService:
         save_started = perf_counter()
         reply, transfer_update = self.apply_transfer_acceptance(prepared.user_message, "".join(reply_parts))
         message_id, reply, message_type, media_url = self.save_assistant_reply(prepared, reply)
+        if message_id is None:
+            self.db.rollback()
+            raise ChatServiceError(502, "模型未返回有效内容", "LLM_EMPTY_RESPONSE")
+        self._complete_success(user_message.id, message_id)
         perf_logger.info(
             "chat_perf stage=assistant_reply_saved user_id=%s session_id=%s user_message_id=%s assistant_message_id=%s message_type=%s stage_ms=%s elapsed_ms=%s",
             self.user_id,
@@ -421,8 +529,6 @@ class ChatService:
             int((perf_counter() - save_started) * 1000),
             int((perf_counter() - started_total) * 1000),
         )
-        user_message.status = "sent"
-        self.db.commit()
         perf_logger.info(
             "chat_perf stage=worker_message_completed user_id=%s session_id=%s user_message_id=%s assistant_message_id=%s total_ms=%s",
             self.user_id,
@@ -441,14 +547,341 @@ class ChatService:
             affinity_score=prepared.affinity_score,
             transfer_update_message_id=transfer_update[0] if transfer_update else None,
             transfer_update_content=transfer_update[1] if transfer_update else None,
+            request_id=user_message.request_id or payload.get("request_id"),
+            client_message_id=user_message.client_message_id,
+            user_message_id=user_message.id,
         )
 
-    def mark_message_failed(self, message_id: int) -> None:
-        message = self.db.query(Message).filter(Message.id == message_id).first()
-        if not message:
-            return
-        message.status = "failed"
+    def _claim_job(self, message_id: int, payload: dict[str, Any]) -> None:
+        now = utcnow()
+        token = uuid4().hex
+        self.processing_token = token
+        reclaimed = bool(payload.get("_queue_reclaimed") or payload.get("_reclaimed"))
+        claimable = Message.status == "queued"
+        if reclaimed:
+            reclaim_age_seconds = max(1, LLM_QUEUE_VISIBILITY_TIMEOUT_SECONDS - 5)
+            cutoff = now - timedelta(seconds=reclaim_age_seconds)
+            claimable = or_(
+                Message.status == "queued",
+                and_(
+                    Message.status == "generating",
+                    Message.processing_started_at.is_not(None),
+                    Message.processing_started_at <= cutoff,
+                ),
+            )
+        updated = (
+            self.db.query(Message)
+            .filter(
+                Message.id == message_id,
+                Message.user_id == self.user_id,
+                Message.role == "user",
+                claimable,
+            )
+            .update(
+                {
+                    Message.status: "generating",
+                    Message.processing_started_at: now,
+                    Message.processing_token: token,
+                    Message.error_code: None,
+                    Message.error_message: None,
+                    Message.updated_at: now,
+                },
+                synchronize_session=False,
+            )
+        )
         self.db.commit()
+        if updated != 1:
+            raise ChatServiceError(409, "任务已由其他 worker 处理", "CHAT_JOB_CLAIM_LOST")
+
+    def _build_worker_prepared(
+        self,
+        *,
+        payload: dict[str, Any],
+        session: ChatSession,
+        persona: Persona,
+        user_message: Message,
+        provider: str,
+        client: Any,
+        model: str,
+    ) -> PreparedChat:
+        started = perf_counter()
+        history = (
+            self.db.query(Message)
+            .filter(
+                Message.session_id == session.id,
+                Message.id != user_message.id,
+                or_(Message.role == "ai", Message.status == "sent"),
+            )
+            .order_by(Message.created_at, Message.id)
+            .all()
+        )
+        first_attempt = int(user_message.attempt_count or 0) <= 1
+        if first_attempt:
+            for event in extract_memory_events(
+                self.db,
+                self.user_id,
+                persona.id,
+                user_message.content,
+            ):
+                if event.confirmed:
+                    self.memory_service.index_event(event)
+            delay_seconds = parse_delay_seconds(user_message.content)
+            if delay_seconds:
+                schedule_delayed_message(
+                    self.user_id,
+                    persona.id,
+                    build_reminder_message(user_message.content),
+                    delay_seconds,
+                )
+        affinity_score = adjust_affinity(
+            self.db,
+            self.user_id,
+            persona,
+            user_message.content if first_attempt else "",
+        )
+        memory_block = memory_context(self.db, self.user_id, persona.id)
+        semantic_memory = self.memory_service.recall_text(
+            self.user_id,
+            persona.id,
+            user_message.content,
+        )
+        if semantic_memory:
+            memory_block += "\n【语义记忆】\n" + semantic_memory
+        summary_block = self.summary_service.latest_summary_text(session.id)
+        image_summary, audio_summary = self._analyze_media(user_message)
+        capabilities = {"sticker", "transfer"}
+        if self.tts_gateway.available:
+            capabilities.add("voice")
+        if self.image_gateway.available:
+            capabilities.add("image")
+        requested_action = detect_requested_action(user_message.content)
+        if requested_action == "voice" and "voice" not in capabilities:
+            raise ChatServiceError(503, "当前未配置语音合成服务", "AI_VOICE_UNAVAILABLE")
+        if requested_action == "image" and "image" not in capabilities:
+            raise ChatServiceError(503, "当前未配置图像生成服务", "IMAGE_GENERATION_UNAVAILABLE")
+        llm_messages = build_chat_messages(
+            persona=persona,
+            history=history,
+            user_msg=user_message.content,
+            memory_block=memory_block,
+            affinity_block=affinity_instruction(affinity_score),
+            summary_block=summary_block,
+            media_url=user_message.media_url,
+            message_type=user_message.message_type,
+            image_summary=image_summary,
+            audio_summary=audio_summary,
+            roleplay=bool(getattr(user_message, "roleplay_mode", payload.get("roleplay_mode", False))),
+            assistant_capabilities=capabilities,
+            requested_action=requested_action,
+        )
+        perf_logger.info(
+            "chat_perf stage=prompt_built user_id=%s session_id=%s user_message_id=%s provider=%s model=%s message_count=%s elapsed_ms=%s streaming=false ttft_ms=null",
+            self.user_id,
+            session.id,
+            user_message.id,
+            provider,
+            model,
+            len(llm_messages),
+            int((perf_counter() - started) * 1000),
+        )
+        return PreparedChat(
+            session=session,
+            session_created=bool(payload.get("session_created")),
+            persona=persona,
+            user_message=user_message,
+            llm_messages=llm_messages,
+            provider=provider,
+            client=client,
+            model=model,
+            persona_mode=bool(getattr(user_message, "persona_mode", payload.get("persona_mode", True))),
+            roleplay_mode=bool(getattr(user_message, "roleplay_mode", payload.get("roleplay_mode", False))),
+            delay_seconds=parse_delay_seconds(user_message.content),
+            affinity_score=affinity_score,
+            request_id=user_message.request_id,
+        )
+
+    def _analyze_media(self, user_message: Message) -> tuple[str | None, str | None]:
+        if user_message.message_type not in {"image", "voice"} or not user_message.media_url:
+            return None, None
+        if user_message.media_analysis_status == "completed" and user_message.media_analysis_text:
+            analysis = user_message.media_analysis_text
+            return (analysis, None) if user_message.message_type == "image" else (None, analysis)
+        try:
+            asset = resolve_chat_media(
+                self.user_id,
+                user_message.message_type,
+                user_message.media_url,
+            )
+        except ChatMediaError as exc:
+            logger.error(
+                "media_analysis_failed user_id=%s session_id=%s message_id=%s modality=%s error_code=%s",
+                self.user_id,
+                user_message.session_id,
+                user_message.id,
+                user_message.message_type,
+                exc.code,
+            )
+            raise ChatServiceError(400, exc.message, exc.code) from exc
+
+        modality = "vision" if user_message.message_type == "image" else "audio"
+        provider = os.getenv("LLM_MULTIMODAL_PROVIDER") or os.getenv(
+            f"LLM_{modality.upper()}_FALLBACK_PROVIDER"
+        )
+        model = os.getenv(f"LLM_MULTIMODAL_{modality.upper()}_MODEL") or os.getenv(
+            f"LLM_{modality.upper()}_FALLBACK_MODEL"
+        )
+        user_message.media_analysis_status = "processing"
+        user_message.media_analysis_provider = provider
+        user_message.media_analysis_model = model
+        self.db.commit()
+        logger.info(
+            "media_analysis_started user_id=%s session_id=%s message_id=%s modality=%s provider=%s model=%s",
+            self.user_id,
+            user_message.session_id,
+            user_message.id,
+            user_message.message_type,
+            provider,
+            model,
+        )
+        try:
+            with acquire_llm_slot(self.user_id):
+                if user_message.message_type == "image":
+                    analysis = self.llm_gateway.describe_image(asset, user_message.content)
+                else:
+                    analysis = self.llm_gateway.describe_audio(asset, user_message.content)
+        except LLMConcurrencyError as exc:
+            logger.error(
+                "media_analysis_failed user_id=%s session_id=%s message_id=%s modality=%s error_code=%s",
+                self.user_id,
+                user_message.session_id,
+                user_message.id,
+                user_message.message_type,
+                exc.code,
+            )
+            raise ChatServiceError(503, exc.message, exc.code) from exc
+        except LLMGatewayError as exc:
+            user_message.media_analysis_status = "failed"
+            self.db.commit()
+            logger.error(
+                "media_analysis_failed user_id=%s session_id=%s message_id=%s modality=%s error_code=%s",
+                self.user_id,
+                user_message.session_id,
+                user_message.id,
+                user_message.message_type,
+                exc.code,
+            )
+            raise ChatServiceError(502, exc.message, exc.code) from exc
+        if not analysis.strip():
+            code = "VISION_FAILED" if user_message.message_type == "image" else "AUDIO_TRANSCRIPTION_FAILED"
+            user_message.media_analysis_status = "failed"
+            self.db.commit()
+            logger.error(
+                "media_analysis_failed user_id=%s session_id=%s message_id=%s modality=%s error_code=%s",
+                self.user_id,
+                user_message.session_id,
+                user_message.id,
+                user_message.message_type,
+                code,
+            )
+            raise ChatServiceError(502, "媒体识别结果为空", code)
+        user_message.media_analysis_text = analysis.strip()[:4000]
+        user_message.media_analysis_status = "completed"
+        self.db.commit()
+        logger.info(
+            "media_analysis_completed user_id=%s session_id=%s message_id=%s modality=%s provider=%s model=%s result_chars=%s",
+            self.user_id,
+            user_message.session_id,
+            user_message.id,
+            user_message.message_type,
+            provider,
+            model,
+            len(user_message.media_analysis_text),
+        )
+        return (
+            (user_message.media_analysis_text, None)
+            if user_message.message_type == "image"
+            else (None, user_message.media_analysis_text)
+        )
+
+    def _complete_success(self, user_message_id: int, result_message_id: int) -> None:
+        self.db.flush()
+        job = (
+            self.db.query(Message)
+            .filter(
+                Message.id == user_message_id,
+                Message.user_id == self.user_id,
+                Message.role == "user",
+                Message.status == "generating",
+                Message.processing_token == self.processing_token,
+            )
+            .with_for_update()
+            .first()
+        )
+        if job is None:
+            self.db.rollback()
+            raise ChatServiceError(409, "任务处理权已失效", "CHAT_JOB_CLAIM_LOST")
+        job.status = "sent"
+        job.result_message_id = result_message_id
+        job.error_code = None
+        job.error_message = None
+        job.api_config_encrypted = None
+        job.processing_token = None
+        job.finished_at = utcnow()
+        self.db.commit()
+        self._refresh_summary_safely(job.session_id)
+
+    def _terminal_result(self, job: Message, persona: Persona) -> ChatResult:
+        if job.status == "failed":
+            raise ChatServiceError(
+                409,
+                job.error_message or "消息处理失败",
+                job.error_code or "CHAT_INTERNAL_ERROR",
+            )
+        reply = (
+            self.db.query(Message)
+            .filter(Message.id == job.result_message_id, Message.role == "ai")
+            .first()
+            if job.result_message_id
+            else None
+        )
+        if reply is None:
+            raise ChatServiceError(500, "聊天结果不存在", "CHAT_RESULT_MISSING")
+        return ChatResult(
+            session_id=job.session_id,
+            reply=reply.content,
+            persona_name=persona.name,
+            message_id=reply.id,
+            message_type=reply.message_type,
+            media_url=reply.media_url,
+            affinity_score=None,
+            request_id=job.request_id,
+            client_message_id=job.client_message_id,
+            user_message_id=job.id,
+        )
+
+    def _refresh_summary_safely(self, session_id: int) -> None:
+        try:
+            if self.summary_service.message_window_needs_summary(session_id):
+                self.summary_service.refresh_summary(session_id)
+        except Exception:
+            self.db.rollback()
+            logger.exception("conversation_summary_refresh_failed session_id=%s", session_id)
+
+    def mark_message_failed(
+        self,
+        message_id: int,
+        code: str = "CHAT_INTERNAL_ERROR",
+        message: str = "消息处理失败，请稍后重试",
+        request_id: str | None = None,
+    ) -> bool:
+        return fail_job(
+            self.db,
+            message_id,
+            code=code,
+            message=message,
+            request_id=request_id,
+            expected_processing_token=self.processing_token,
+        )
 
     def accept_transfer(self, message_id: int) -> tuple[int, int, str]:
         message = (
@@ -496,8 +929,6 @@ class ChatService:
 
         payload["status"] = "accepted"
         user_message.content = json.dumps(payload, ensure_ascii=False)
-        self.db.commit()
-        self.db.refresh(user_message)
         return clean_reply, (user_message.id, user_message.content)
 
     def assist_input(
@@ -579,58 +1010,82 @@ class ChatService:
             return None, reply, "text", None
         reply = clean_chat_mode_reply(reply, prepared)
         filtered = filter_content(reply, self.user_id, prepared.persona.id)["content"]
-        transfer_payload = self._extract_ai_transfer_payload(filtered)
-        if transfer_payload:
-            message = Message(
-                session_id=prepared.session.id,
-                role="ai",
-                content=json.dumps(transfer_payload, ensure_ascii=False),
-                message_type="transfer",
-                media_url=None,
-                status="sent",
+        try:
+            action = parse_assistant_action(filtered)
+        except AssistantActionError as exc:
+            raise ChatServiceError(502, exc.message, exc.code) from exc
+        requested_action = detect_requested_action(prepared.user_message.content)
+        if action.kind is AssistantActionKind.TEXT and requested_action == "voice":
+            action = AssistantAction(kind=AssistantActionKind.VOICE, text=action.text)
+        elif action.kind is AssistantActionKind.TEXT and requested_action in {"sticker", "meme"}:
+            action = AssistantAction(
+                kind=AssistantActionKind.STICKER,
+                sticker_keyword=(action.text or "开心")[:40],
             )
-            self.db.add(message)
-            self.db.commit()
-            self.db.refresh(message)
-            if self.summary_service.message_window_needs_summary(prepared.session.id):
-                self.summary_service.refresh_summary(prepared.session.id)
-            return message.id, message.content, "transfer", None
-
-        voice_payload = self._extract_ai_voice_payload(filtered)
-        if voice_payload:
-            voice_text = voice_payload["text"]
-            voice_id = self._resolve_ai_voice_id(prepared.persona, voice_payload.get("voice_id"))
-            media_url = self._synthesize_ai_voice(voice_text, voice_id)
-            message = Message(
-                session_id=prepared.session.id,
-                role="ai",
-                content=voice_text,
-                message_type="voice",
-                media_url=media_url,
-                status="sent",
+        elif action.kind is AssistantActionKind.TEXT and requested_action == "image":
+            action = AssistantAction(
+                kind=AssistantActionKind.IMAGE,
+                image_prompt=prepared.user_message.content[:1000],
             )
-            self.db.add(message)
-            self.db.commit()
-            self.db.refresh(message)
-            if self.summary_service.message_window_needs_summary(prepared.session.id):
-                self.summary_service.refresh_summary(prepared.session.id)
-            return message.id, message.content, "voice", message.media_url
 
-        sticker = resolve_sticker_reply(filtered, prepared.persona)
+        content = action.text
+        message_type = "text"
+        media_url: str | None = None
+        if action.kind is AssistantActionKind.TRANSFER:
+            transfer_payload = self._build_transfer_payload(action.amount or "", action.note)
+            if transfer_payload is None:
+                raise ChatServiceError(502, "模型返回的转账动作无效", "ASSISTANT_ACTION_INVALID")
+            content = json.dumps(transfer_payload, ensure_ascii=False)
+            message_type = "transfer"
+        elif action.kind is AssistantActionKind.VOICE:
+            voice_id = self._resolve_ai_voice_id(prepared.persona, action.voice_id)
+            try:
+                media_url = self.tts_gateway.synthesize(text=action.text, voice_id=voice_id)
+            except TTSGatewayError as exc:
+                status_code = 503 if exc.code == "AI_VOICE_UNAVAILABLE" else 502
+                raise ChatServiceError(status_code, exc.message, exc.code) from exc
+            if not media_url:
+                raise ChatServiceError(502, "语音生成失败", "TTS_FAILED")
+            content = action.text
+            message_type = "voice"
+        elif action.kind is AssistantActionKind.IMAGE:
+            try:
+                media_url = self.image_gateway.generate(action.image_prompt or "", self.user_id)
+            except ImageGatewayError as exc:
+                status_code = 429 if exc.code == "IMAGE_RATE_LIMITED" else (
+                    503 if exc.code == "IMAGE_GENERATION_UNAVAILABLE" else 502
+                )
+                raise ChatServiceError(status_code, exc.message, exc.code) from exc
+            content = ""
+            message_type = "image"
+        elif action.kind is AssistantActionKind.STICKER:
+            sticker = resolve_sticker_reply(
+                f"[表情包：{action.sticker_keyword or '开心'}]",
+                prepared.persona,
+            )
+            if not sticker.media_url:
+                raise ChatServiceError(502, "没有找到可用表情包", "STICKER_NOT_FOUND")
+            sticker_path = Path(__file__).resolve().parents[2] / sticker.media_url.lstrip("/")
+            if not sticker_path.is_file():
+                raise ChatServiceError(502, "表情包文件不存在", "STICKER_NOT_FOUND")
+            content = sticker.content
+            message_type = "meme"
+            media_url = sticker.media_url
+        elif not content.strip():
+            return None, content, "text", None
+
         message = Message(
             session_id=prepared.session.id,
+            user_id=self.user_id,
             role="ai",
-            content=sticker.content,
-            message_type=sticker.message_type,
-            media_url=sticker.media_url,
+            content=content,
+            message_type=message_type,
+            media_url=media_url,
             status="sent",
         )
         self.db.add(message)
-        self.db.commit()
-        self.db.refresh(message)
-        if self.summary_service.message_window_needs_summary(prepared.session.id):
-            self.summary_service.refresh_summary(prepared.session.id)
-        return message.id, sticker.content, sticker.message_type, sticker.media_url
+        self.db.flush()
+        return message.id, content, message_type, media_url
 
     def _extract_ai_transfer_payload(self, reply: str) -> dict[str, str] | None:
         match = _AI_TRANSFER_PATTERN.search(reply)
@@ -700,13 +1155,8 @@ class ChatService:
             return resolve_voice_id(str(voice_config.get("voice_id") or "")).id
         return resolve_voice_id(None).id
 
-    def _synthesize_ai_voice(self, text: str, voice_id: str) -> str | None:
-        try:
-            return self.tts_gateway.synthesize(text=text, voice_id=voice_id)
-        except TTSGatewayError:
-            return None
-        except Exception:
-            return None
+    def _synthesize_ai_voice(self, text: str, voice_id: str) -> str:
+        return self.tts_gateway.synthesize(text=text, voice_id=voice_id)
 
     def _extract_ai_transfer_json(self, reply: str) -> dict[str, str] | None:
         text = reply.strip()

@@ -25,7 +25,7 @@ ExecStart=/opt/ai-chat-backend/venv/bin/uvicorn app.main:app \
     --proxy-headers \
     --timeout-keep-alive 120 \
     --timeout-graceful-shutdown 30 \
-    --workers 4 \
+    --workers 1 \
     --log-level info
 
 # 环境变量

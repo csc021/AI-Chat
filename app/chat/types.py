@@ -22,6 +22,7 @@ class ChatInput:
     api_endpoint: str | None = None
     model: str | None = None
     client_message_id: str | None = None
+    request_id: str | None = None
 
 
 @dataclass
@@ -38,6 +39,9 @@ class PreparedChat:
     roleplay_mode: bool
     delay_seconds: int | None
     affinity_score: int | None
+    request_id: str | None = None
+    should_enqueue: bool = True
+    duplicate: bool = False
 
 
 @dataclass
@@ -51,6 +55,10 @@ class ChatResult:
     affinity_score: int | None
     transfer_update_message_id: int | None = None
     transfer_update_content: str | None = None
+    request_id: str | None = None
+    client_message_id: str | None = None
+    user_message_id: int | None = None
+    status: str = "sent"
 
 
 @dataclass
@@ -60,6 +68,10 @@ class QueuedChatResult:
     user_message_id: int
     persona_name: str
     status: str
+    request_id: str | None = None
+    client_message_id: str | None = None
+    should_enqueue: bool = True
+    duplicate: bool = False
 
 
 class ChatServiceError(Exception):

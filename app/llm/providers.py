@@ -32,7 +32,7 @@ PROVIDERS = {
     },
     "openai": {
         "api_key": os.getenv("OPENAI_API_KEY", ""),
-        "base_url": os.getenv("OPENAI_BASE_URL", "https://api.example-relay.com"),
+        "base_url": os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1"),
         "model": os.getenv("OPENAI_MODEL", "gpt-5.5"),
     },
 }

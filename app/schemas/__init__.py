@@ -12,6 +12,7 @@ from app.schemas.auth import (
     UserUpdate,
 )
 from app.schemas.chat import (
+    ChatJobStatusResponse,
     ChatRequest,
     InputAssistRequest,
     InputAssistResponse,
@@ -59,7 +60,7 @@ __all__ = [
     "RefreshTokenRequest", 
     "ForgotPasswordRequest", "ResetPasswordRequest", "ChangePasswordRequest",
     "UserUpdate",
-    "ChatRequest", "QueuedChatResponse", "SessionBrief", "MessageItem", "SessionDetail",
+    "ChatRequest", "QueuedChatResponse", "ChatJobStatusResponse", "SessionBrief", "MessageItem", "SessionDetail",
     "TransferAcceptResponse", "InputAssistRequest", "InputAssistResponse",
     "PersonaCreate", "PersonaResponse", "SensitiveCheckResponse",
     "MemoryEventCreate", "MemoryEventUpdate", "MemoryEventResponse",

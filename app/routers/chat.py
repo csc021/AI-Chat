@@ -3,12 +3,16 @@
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
+from uuid import UUID, uuid4
 
 from app.database import get_db
+from app.chat.job_state import fail_job, get_job_by_client_message_id, job_status_payload, persist_queue_id
+from app.logging_utils import new_request_id, request_id_var, set_request_id
 from app.models.models import ChatSession, ConversationSummary, Favorite, Message
 from app.managers.queue_manager import chat_queue_manager
 from app.schemas import (
     ChatRequest,
+    ChatJobStatusResponse,
     InputAssistRequest,
     InputAssistResponse,
     QueuedChatResponse,
@@ -32,12 +36,19 @@ def send_message(
     user_id: int = Depends(get_current_user),
 ):
     """发送消息并写入 LLM 队列，AI 回复由后台 worker 生成后通过 WebSocket 推送。"""
+    request_id = request_id_var.get()
+    if not request_id or request_id == "-":
+        request_id = new_request_id()
+        set_request_id(request_id)
+    client_message_id = req.client_message_id or str(uuid4())
+    failed_user_message_id: int | None = None
+    failed_session_id = req.session_id
     service = ChatService(db, user_id)
     try:
         payload, queued = service.build_queue_payload(ChatInput(
             persona_id=req.persona_id,
             session_id=req.session_id,
-            client_message_id=req.client_message_id,
+            client_message_id=client_message_id,
             message=req.message,
             message_type=req.message_type,
             media_url=req.media_url,
@@ -47,18 +58,73 @@ def send_message(
             api_key=req.api_key,
             api_endpoint=req.api_endpoint,
             model=req.model,
+            request_id=request_id,
         ))
-        queue_id = chat_queue_manager.enqueue_chat(payload)
+        failed_user_message_id = queued.user_message_id
+        failed_session_id = queued.session_id
+        if queued.should_enqueue:
+            try:
+                queue_id = chat_queue_manager.enqueue_chat(payload)
+            except Exception as exc:
+                fail_job(
+                    db,
+                    queued.user_message_id,
+                    code="QUEUE_UNAVAILABLE",
+                    message="消息队列暂时不可用",
+                    request_id=request_id,
+                    user_id=user_id,
+                )
+                raise ChatServiceError(503, "消息队列暂时不可用", "QUEUE_UNAVAILABLE") from exc
+            persist_queue_id(db, queued.user_message_id, queue_id)
+            queued.queue_id = queue_id
+        else:
+            queue_id = queued.queue_id or ""
     except ChatServiceError as exc:
-        raise HTTPException(exc.status_code, exc.detail) from exc
+        raise HTTPException(
+            exc.status_code,
+            {
+                "type": "chat_error",
+                "version": 2,
+                "request_id": request_id,
+                "client_message_id": client_message_id,
+                "session_id": failed_session_id,
+                "user_message_id": failed_user_message_id,
+                "status": "failed",
+                "code": exc.code,
+                "message": exc.detail,
+            },
+        ) from exc
 
     return QueuedChatResponse(
+        version=2,
+        request_id=queued.request_id or request_id,
+        client_message_id=queued.client_message_id or payload["client_message_id"],
         queue_id=queue_id,
         session_id=queued.session_id,
         user_message_id=queued.user_message_id,
         persona_name=queued.persona_name,
         status=queued.status,
     )
+
+
+@router.get(
+    "/jobs/by-client-message-id/{client_message_id}",
+    response_model=ChatJobStatusResponse,
+)
+def get_chat_job_by_client_message_id(
+    client_message_id: str,
+    db: Session = Depends(get_db),
+    user_id: int = Depends(get_current_user),
+):
+    """Return the durable job state used to reconcile a disconnected client."""
+    try:
+        canonical_client_message_id = str(UUID(client_message_id))
+    except ValueError as exc:
+        raise HTTPException(400, "client_message_id 必须是 UUID") from exc
+    job = get_job_by_client_message_id(db, user_id, canonical_client_message_id)
+    if job is None:
+        raise HTTPException(404, "聊天请求不存在")
+    return ChatJobStatusResponse(**job_status_payload(db, job))
 
 
 # ===== 断线续传 =====
@@ -78,7 +144,6 @@ def get_pending_reply(
     if not session:
         raise HTTPException(404, "会话不存在")
 
-    query = db.query(Message).filter(Message.session_id == session_id, Message.role == "ai")
     if after_message_id:
         user_message = (
             db.query(Message)
@@ -91,14 +156,30 @@ def get_pending_reply(
         )
         if not user_message:
             raise HTTPException(404, "用户消息不存在")
-        query = query.filter(Message.id > after_message_id).order_by(Message.id.asc())
+        if user_message.status == "failed":
+            return {
+                "reply": None,
+                "session_id": session_id,
+                "status": "failed",
+                "error_code": user_message.error_code,
+                "error_message": user_message.error_message,
+                "request_id": user_message.request_id,
+                "client_message_id": user_message.client_message_id,
+            }
+        last_ai = (
+            db.query(Message)
+            .filter(Message.id == user_message.result_message_id, Message.role == "ai")
+            .first()
+            if user_message.result_message_id
+            else None
+        )
     else:
-        query = query.order_by(Message.created_at.desc(), Message.id.desc())
-
-    last_ai = (
-        query
-        .first()
-    )
+        last_ai = (
+            db.query(Message)
+            .filter(Message.session_id == session_id, Message.role == "ai")
+            .order_by(Message.created_at.desc(), Message.id.desc())
+            .first()
+        )
     if not last_ai:
         status = None
         if after_message_id:

@@ -16,7 +16,13 @@ set -euo pipefail
 # ---------------------------------------------------------------------------
 PROJECT_DIR="/opt/ai-chat-backend"
 GIT_REMOTE="${GIT_REMOTE:-}"
-DOMAIN_OR_IP="chat.example.com"
+DOMAIN_OR_IP="${DOMAIN_OR_IP:-}"
+SSL_EMAIL="${SSL_EMAIL:-}"
+
+if [ -n "${DOMAIN_OR_IP}" ] && [[ ! "${DOMAIN_OR_IP}" =~ ^[A-Za-z0-9.-]+$ ]]; then
+    echo "Invalid DOMAIN_OR_IP: use only a hostname or IP address" >&2
+    exit 1
+fi
 
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
@@ -105,7 +111,7 @@ install_deps() {
     fi
 
     # Common tools
-    ${PKG_INSTALL} curl git ${NETCAT_PKG}
+    ${PKG_INSTALL} curl git openssl ${NETCAT_PKG}
     log "Dependencies ready"
 }
 
@@ -113,10 +119,21 @@ install_deps() {
 ensure_env() {
     if [ ! -f .env ]; then
         warn ".env not found, creating from template..."
-        cat > .env <<'ENVEOF'
-DATABASE_URL=postgresql+psycopg2://postgres:Csc%40123123@postgres:5432/ai_chat
-REDIS_URL=redis://:Csc%40123123@redis:6379/0
+        POSTGRES_PASSWORD="$(openssl rand -hex 24)"
+        REDIS_PASSWORD="$(openssl rand -hex 24)"
+        JWT_SECRET="$(openssl rand -hex 32)"
+        CREDENTIAL_SECRET="$(openssl rand -hex 32)"
+        FINGERPRINT_SECRET="$(openssl rand -hex 32)"
+        cat > .env <<ENVEOF
+POSTGRES_DB=ai_chat
+POSTGRES_USER=postgres
+APP_ENV=production
+POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+REDIS_PASSWORD=${REDIS_PASSWORD}
+DATABASE_URL=postgresql+psycopg2://postgres:${POSTGRES_PASSWORD}@postgres:5432/ai_chat
+REDIS_URL=redis://:${REDIS_PASSWORD}@redis:6379/0
 REDIS_MAX_CONNECTIONS=100
+REDIS_ALLOW_MEMORY_FALLBACK=false
 DB_POOL_SIZE=20
 DB_MAX_OVERFLOW=40
 DB_POOL_TIMEOUT_SECONDS=10
@@ -127,7 +144,10 @@ RATE_LIMIT_WS_CONNECT_PER_MINUTE=10
 RATE_LIMIT_CHAT_PER_MINUTE=50
 WS_HEARTBEAT_SECONDS=30
 WS_MAX_CONNECTIONS_PER_USER=100
-SECRET_KEY=CHANGE_ME_GENERATE_WITH_openssl_rand_hex_32
+SECRET_KEY=${JWT_SECRET}
+CHAT_CREDENTIAL_ENCRYPTION_KEY=${CREDENTIAL_SECRET}
+CHAT_REQUEST_FINGERPRINT_KEY=${FINGERPRINT_SECRET}
+LLM_CREDENTIAL_TTL_SECONDS=86400
 ALGORITHM=HS256
 ACCESS_TOKEN_EXPIRE_MINUTES=60
 ZHIPU_API_KEY=YOUR_ZHIPU_API_KEY
@@ -139,7 +159,7 @@ DEEPSEEK_MODEL=deepseek-chat
 DEFAULT_LLM_PROVIDER=zhipu
 SMTP_HOST=smtp.qq.com
 SMTP_PORT=587
-SMTP_USER=support@ai-chat-app.example.com
+SMTP_USER=YOUR_SMTP_ACCOUNT
 SMTP_AUTH_CODE=YOUR_SMTP_AUTH_CODE
 ENVEOF
         log ".env created. Edit API keys before re-running."
@@ -186,8 +206,12 @@ do_init() {
     setup_nginx
     docker compose restart backend
     log "===== First Deploy Complete ====="
-    log "Backend:  http://${DOMAIN_OR_IP}:8000/"
-    log "Health:   http://${DOMAIN_OR_IP}/health"
+    if [ -n "${DOMAIN_OR_IP}" ]; then
+        log "Backend:  http://${DOMAIN_OR_IP}/"
+        log "Health:   http://${DOMAIN_OR_IP}/health"
+    else
+        log "Backend is listening through Nginx on this server. Set DOMAIN_OR_IP for named URLs and SSL."
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -216,13 +240,19 @@ setup_nginx() {
 
     # RHEL/CentOS uses conf.d/, Debian uses sites-available/sites-enabled
     if [ "${NGINX_CONF_DIR}" = "/etc/nginx/conf.d" ]; then
-        cp nginx.conf "${NGINX_CONF_DIR}/jing.conf"
+        NGINX_TARGET="${NGINX_CONF_DIR}/jing.conf"
+        cp nginx.conf "${NGINX_TARGET}"
         # Remove default server block if present
         rm -f /etc/nginx/conf.d/default.conf
     else
-        cp nginx.conf "${NGINX_CONF_DIR}/jing"
-        ln -sf "${NGINX_CONF_DIR}/jing" "${NGINX_ENABLED_DIR}/jing"
+        NGINX_TARGET="${NGINX_CONF_DIR}/jing"
+        cp nginx.conf "${NGINX_TARGET}"
+        ln -sf "${NGINX_TARGET}" "${NGINX_ENABLED_DIR}/jing"
         rm -f "${NGINX_ENABLED_DIR}/default"
+    fi
+
+    if [ -n "${DOMAIN_OR_IP}" ]; then
+        sed -i "s/server_name _;/server_name ${DOMAIN_OR_IP};/" "${NGINX_TARGET}"
     fi
 
     nginx -t && systemctl reload nginx
@@ -232,12 +262,16 @@ setup_nginx() {
 # ---------------------------------------------------------------------------
 do_ssl() {
     log "Setting up SSL..."
+    if [ -z "${DOMAIN_OR_IP}" ] || [ -z "${SSL_EMAIL}" ]; then
+        err "Set DOMAIN_OR_IP and SSL_EMAIL before running --ssl"
+        exit 1
+    fi
     detect_os
     if ! command -v certbot &>/dev/null; then
         ${PKG_UPDATE}
         ${PKG_INSTALL} ${CERTBOT_PKG}
     fi
-    certbot --nginx -d "${DOMAIN_OR_IP}" --non-interactive --agree-tos -m admin@example.com
+    certbot --nginx --redirect -d "${DOMAIN_OR_IP}" --non-interactive --agree-tos -m "${SSL_EMAIL}"
     log "SSL configured"
 }
 

@@ -12,7 +12,7 @@ COPY requirements.txt .
 RUN sed -i 's/deb.debian.org/mirrors.aliyun.com/g' /etc/apt/sources.list.d/debian.sources && \
     sed -i 's/security.debian.org/mirrors.aliyun.com/g' /etc/apt/sources.list.d/debian.sources && \
     apt-get update && \
-    apt-get install -y --no-install-recommends gcc build-essential && \
+    apt-get install -y --no-install-recommends gcc build-essential ffmpeg && \
     python -m pip install --upgrade pip setuptools wheel && \
     pip install --no-cache-dir --default-timeout=120 -r requirements.txt && \
     apt-get purge -y --auto-remove gcc build-essential && \

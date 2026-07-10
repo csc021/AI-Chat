@@ -1,6 +1,7 @@
 # JWT 认证工具 — Token 签发、验证、密码哈希
 
 import os
+import secrets
 from datetime import datetime, timedelta, timezone
 
 from jose import JWTError, jwt
@@ -9,7 +10,9 @@ from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 
 # ===== 配置 =====
-SECRET_KEY = os.getenv("SECRET_KEY", "dev-secret-change-me")
+# Local processes can still start without a .env, but never share a known JWT
+# signing secret. Production deployments provide a stable SECRET_KEY.
+SECRET_KEY = os.getenv("SECRET_KEY") or secrets.token_urlsafe(48)
 ALGORITHM = os.getenv("ALGORITHM", "HS256")
 ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "43200"))  # 30 days
 REFRESH_TOKEN_EXPIRE_MINUTES = int(os.getenv("REFRESH_TOKEN_EXPIRE_MINUTES", "43200"))  # 30 days

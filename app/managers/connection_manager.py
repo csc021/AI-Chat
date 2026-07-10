@@ -155,21 +155,34 @@ async def push_chat_result(
     affinity_score: int | None,
     client_message_id: str | None = None,
     error_code: str | None = None,
+    request_id: str | None = None,
+    user_message_id: int | None = None,
+    retryable: bool = False,
 ) -> int:
     """Push an async chat result to the user's app-level socket."""
     event_type = "chat_error" if error_code else "chat_done"
-    return await manager.broadcast_to_user(user_id, {
+    event = {
         "type": event_type,
-        "version": 1,
+        "version": 2,
+        "request_id": request_id,
         "session_id": session_id,
         "message_id": message_id,
+        "user_message_id": user_message_id,
         "client_message_id": client_message_id,
         "content": content,
         "message_type": message_type,
         "media_url": media_url,
         "affinity_score": affinity_score,
         "error_code": error_code,
-    })
+        "status": "failed" if error_code else "sent",
+    }
+    if error_code:
+        event.update({
+            "code": error_code,
+            "message": content,
+            "retryable": retryable,
+        })
+    return await manager.broadcast_to_user(user_id, event)
 
 
 async def push_transfer_update(
@@ -327,6 +340,9 @@ def push_chat_result_nowait(
     affinity_score: int | None,
     client_message_id: str | None = None,
     error_code: str | None = None,
+    request_id: str | None = None,
+    user_message_id: int | None = None,
+    retryable: bool = False,
 ) -> None:
     """Submit async chat result push to the WebSocket loop from worker code."""
     _submit_push_coroutine(
@@ -340,6 +356,9 @@ def push_chat_result_nowait(
             affinity_score=affinity_score,
             client_message_id=client_message_id,
             error_code=error_code,
+            request_id=request_id,
+            user_message_id=user_message_id,
+            retryable=retryable,
         ),
         event_type="chat_error" if error_code else "chat_done",
         user_id=user_id,

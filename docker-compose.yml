@@ -6,16 +6,16 @@ services:
     container_name: jing_postgres
     restart: always
     environment:
-      POSTGRES_DB: ai_chat
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: Csc@123123
+      POSTGRES_DB: ${POSTGRES_DB:-ai_chat}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
       TZ: Asia/Shanghai
     ports:
       - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d ai_chat"]
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
       interval: 10s
       timeout: 5s
       retries: 10
@@ -28,16 +28,11 @@ services:
       - "127.0.0.1:6379:6379"
     volumes:
       - redis_data:/data
-    command:
-      [
-        "redis-server",
-        "--requirepass", "Csc@123123",
-        "--appendonly", "yes",
-        "--maxmemory", "256mb",
-        "--maxmemory-policy", "allkeys-lru"
-      ]
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}
+    command: ["sh", "-c", "exec redis-server --requirepass \"$$REDIS_PASSWORD\" --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru"]
     healthcheck:
-      test: ["CMD", "redis-cli", "-a", "Csc@123123", "ping"]
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
       interval: 10s
       timeout: 5s
       retries: 10
@@ -47,7 +42,8 @@ services:
     container_name: jing_backend
     restart: always
     ports:
-      - "8000:8000"
+      # Production traffic must enter through the TLS-terminating reverse proxy.
+      - "${BACKEND_BIND_ADDRESS:-127.0.0.1}:8000:8000"
     depends_on:
       postgres:
         condition: service_healthy
@@ -56,8 +52,7 @@ services:
     env_file:
       - .env
     environment:
-      DATABASE_URL: postgresql+psycopg2://postgres:Csc%40123123@postgres:5432/ai_chat
-      REDIS_URL: redis://:Csc%40123123@redis:6379/0
+      APP_ENV: ${APP_ENV:-production}
       LLM_WORKER_COUNT: "5"
       TZ: Asia/Shanghai
     volumes:

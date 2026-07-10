@@ -2,17 +2,20 @@
 import re
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException
-import httpx
+from fastapi import APIRouter, Depends, HTTPException
 
+from app.config import ALLOW_INSECURE_CUSTOM_API_ENDPOINTS, ALLOW_PRIVATE_CUSTOM_API_ENDPOINTS
+from app.llm.gateway import LLMGateway, LLMGatewayError
 from app.schemas import ApiConfigRequest, ApiStatusResponse, PingRequest, ProviderStatus
 from app.llm.providers import DEFAULT_PROVIDER, PROVIDERS
+from app.utils.auth import get_current_user
+from app.utils.network_security import UnsafeEndpointError, validate_outbound_base_url
 
 router = APIRouter(prefix="/system", tags=["系统"])
 
 
 @router.get("/api-status", response_model=ApiStatusResponse)
-def api_status():
+def api_status(_user_id: int = Depends(get_current_user)):
     providers = []
     current = PROVIDERS.get(DEFAULT_PROVIDER, {})
     for name, cfg in PROVIDERS.items():
@@ -33,47 +36,82 @@ def api_status():
 
 
 @router.post("/ping")
-def ping_provider(data: PingRequest):
+def ping_provider(data: PingRequest, _user_id: int = Depends(get_current_user)):
     started = time.perf_counter()
     provider = data.provider or "custom"
     status = "ok"
-    base_url = data.endpoint
-    api_key = data.api_key
-    if provider != "custom" and provider not in PROVIDERS:
-        status = "unknown_provider"
-    elif provider != "custom" and not PROVIDERS[provider].get("api_key"):
-        status = "not_configured"
-    elif provider != "custom":
-        cfg = PROVIDERS[provider]
-        base_url = cfg.get("base_url")
-        api_key = cfg.get("api_key")
-    elif not base_url or not api_key:
-        status = "not_configured"
-
-    if status == "ok":
-        try:
-            url = (base_url or "").rstrip("/") + "/models"
-            with httpx.Client(timeout=8) as client:
-                response = client.get(url, headers={"Authorization": f"Bearer {api_key}"})
-            if response.status_code >= 400:
-                status = "request_failed"
-        except Exception:
-            status = "request_failed"
+    message = "连接可用"
+    gateway = LLMGateway(timeout_seconds=8)
+    try:
+        endpoint = data.endpoint
+        if provider == "custom":
+            if not data.api_key or not endpoint or not data.model:
+                raise LLMGatewayError("LLM_AUTH_FAILED", "自定义模型配置不完整", "custom")
+            endpoint = validate_outbound_base_url(
+                endpoint,
+                allow_insecure=ALLOW_INSECURE_CUSTOM_API_ENDPOINTS,
+                allow_private=ALLOW_PRIVATE_CUSTOM_API_ENDPOINTS,
+            )
+        resolved_provider, client, model = gateway.resolve_provider(
+            provider,
+            data.api_key,
+            endpoint,
+            data.model,
+        )
+        response = client.chat.completions.create(
+            model=model,
+            messages=[{"role": "user", "content": "只回复 OK"}],
+            temperature=0,
+            max_tokens=2,
+            timeout=8,
+        )
+        if not response.choices:
+            raise LLMGatewayError("LLM_EMPTY_RESPONSE", "模型未返回有效结果", resolved_provider)
+    except UnsafeEndpointError as exc:
+        status = "unsafe_endpoint"
+        message = str(exc)
+    except LLMGatewayError as exc:
+        status = exc.code
+        message = exc.message
+    except Exception as exc:
+        error = gateway._normalize_error(exc, provider)
+        status = error.code
+        message = error.message
     latency_ms = int((time.perf_counter() - started) * 1000)
-    return {"provider": provider, "latency_ms": latency_ms, "status": status}
+    return {
+        "provider": provider,
+        "latency_ms": latency_ms,
+        "status": status,
+        "message": message,
+    }
 
 
 @router.post("/api-config")
-def save_api_config(data: ApiConfigRequest):
+def save_api_config(data: ApiConfigRequest, _user_id: int = Depends(get_current_user)):
+    if data.provider == "custom":
+        if not data.endpoint or not data.api_key or not data.model:
+            raise HTTPException(status_code=400, detail="自定义模型配置不完整")
+        try:
+            validate_outbound_base_url(
+                data.endpoint,
+                allow_insecure=ALLOW_INSECURE_CUSTOM_API_ENDPOINTS,
+                allow_private=ALLOW_PRIVATE_CUSTOM_API_ENDPOINTS,
+            )
+        except UnsafeEndpointError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    elif data.provider not in PROVIDERS:
+        raise HTTPException(status_code=400, detail="未知模型供应商")
     return {
-        "message": "API 配置已接收。当前后端配置仍以环境变量为准，客户端自定义配置将由前端本地保存。",
+        "message": "配置由客户端安全存储，并从下一条新消息开始生效。",
         "provider": data.provider,
         "model": data.model,
+        "persisted": False,
+        "effective_from": "next_request",
     }
 
 
 @router.get("/error-log/{request_id}")
-def get_error_log(request_id: str):
+def get_error_log(request_id: str, user_id: int = Depends(get_current_user)):
     """Query sanitized server error log blocks by request_id."""
     if not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", request_id):
         raise HTTPException(status_code=400, detail="无效的错误ID")
@@ -89,14 +127,14 @@ def get_error_log(request_id: str):
         if re.match(r"^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}", line):
             if current:
                 block = "\n".join(current)
-                if f"request_id={request_id}" in block:
+                if f"request_id={request_id}" in block and _belongs_to_user(block, user_id):
                     blocks.append(_redact_log_block(block))
             current = [line]
         else:
             current.append(line)
     if current:
         block = "\n".join(current)
-        if f"request_id={request_id}" in block:
+        if f"request_id={request_id}" in block and _belongs_to_user(block, user_id):
             blocks.append(_redact_log_block(block))
 
     return {
@@ -104,6 +142,10 @@ def get_error_log(request_id: str):
         "found": bool(blocks),
         "entries": blocks[-5:],
     }
+
+
+def _belongs_to_user(block: str, user_id: int) -> bool:
+    return bool(re.search(rf"\buser_id={user_id}\b", block))
 
 
 def _redact_log_block(block: str) -> str:

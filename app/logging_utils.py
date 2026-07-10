@@ -28,6 +28,10 @@ def set_request_id(request_id: str) -> None:
     request_id_var.set(request_id or "-")
 
 
+def get_request_id() -> str:
+    return request_id_var.get()
+
+
 def epoch_ms() -> int:
     return int(time.time() * 1000)
 
