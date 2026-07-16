@@ -120,8 +120,11 @@ def add_watermark_to_text(content: str, user_id: int, persona_id: int) -> str:
 
 
 def strip_invisible_text(content: str) -> str:
-    """Remove invisible control/watermark characters from user-visible text."""
-    return ZERO_WIDTH_RE.sub("", content or "").strip()
+    """Remove invisible and internal control content from user-visible text."""
+    cleaned = ZERO_WIDTH_RE.sub("", content or "")
+    # Scheduling markers are model-control syntax, never user-facing chat text.
+    cleaned = re.sub(r"\s*\[\[DELAYED_MESSAGE\b[^\]]*\]\]", "", cleaned, flags=re.IGNORECASE)
+    return cleaned.strip()
 
 
 def encode_zero_width(text: str) -> str:

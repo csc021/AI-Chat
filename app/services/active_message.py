@@ -64,6 +64,7 @@ def _build_active_message_prompt(
     persona_data: dict | None,
     trigger_type: str,
     memory_context: str = "",
+    recent_messages: str = "",
 ) -> str:
     """构建生成主动消息的 system prompt"""
 
@@ -89,6 +90,9 @@ def _build_active_message_prompt(
 
 {trigger_desc}
 
+最近已经主动说过的话（只用于避免重复，不要复述）：
+{recent_messages or "暂无"}
+
 要求:
 1. 严格以「{persona_name}」的口吻说话
 2. 消息长度控制在 1-3 句话，像真实聊天一样自然简短
@@ -96,6 +100,7 @@ def _build_active_message_prompt(
 4. 用口语化、生活化的语言
 5. 不要加任何前缀、标签或角色名标注
 6. 直接输出消息内容，不要有任何额外说明
+7. 不要重复泛泛的“今天过得怎么样”“有没有想我”“记得照顾自己”等问候；必须结合当前触发原因或换一个具体、自然的话题
 
 请你现在发送这条消息:"""
 
@@ -115,11 +120,25 @@ def generate_single_active_message(
         生成的消息文本；失败返回 None
     """
     persona_name = _get_persona_name(persona.persona_data, persona.name)
+    recent_messages = ""
+    if db is not None:
+        recent_messages = "\n".join(
+            f"- {item.content}"
+            for item in db.query(ActiveMessage)
+            .filter(
+                ActiveMessage.user_id == persona.user_id,
+                ActiveMessage.persona_id == persona.id,
+            )
+            .order_by(ActiveMessage.created_at.desc(), ActiveMessage.id.desc())
+            .limit(5)
+            .all()
+        )
     prompt = _build_active_message_prompt(
         persona_name=persona_name,
         persona_data=persona.persona_data,
         trigger_type=trigger_type,
         memory_context=memory_context,
+        recent_messages=recent_messages,
     )
 
     messages = [{"role": "user", "content": prompt}]
