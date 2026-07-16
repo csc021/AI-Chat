@@ -133,6 +133,8 @@ async def push_active_message(
     persona_id: int,
     content: str,
     trigger_type: str,
+    session_id: int | None = None,
+    chat_message_id: int | None = None,
 ) -> int:
     """Push an active message event to all connected sessions of a user."""
     return await manager.broadcast_to_user(user_id, {
@@ -142,6 +144,8 @@ async def push_active_message(
         "persona_id": persona_id,
         "content": content,
         "trigger_type": trigger_type,
+        "session_id": session_id,
+        "chat_message_id": chat_message_id,
     })
 
 
@@ -207,10 +211,20 @@ def push_active_message_nowait(
     persona_id: int,
     content: str,
     trigger_type: str,
+    session_id: int | None = None,
+    chat_message_id: int | None = None,
 ) -> None:
     """Submit active-message push to the WebSocket loop from sync worker code."""
     _submit_push_coroutine(
-        push_active_message(user_id, msg_id, persona_id, content, trigger_type),
+        push_active_message(
+            user_id,
+            msg_id,
+            persona_id,
+            content,
+            trigger_type,
+            session_id,
+            chat_message_id,
+        ),
         event_type="active_message",
         user_id=user_id,
         message_id=msg_id,

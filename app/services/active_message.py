@@ -11,7 +11,7 @@ import random
 from datetime import datetime, timedelta, timezone
 from sqlalchemy.orm import Session
 
-from app.models.models import MemoryEvent, Persona, ActiveMessage
+from app.models.models import ActiveMessage, ChatSession, MemoryEvent, Message, Persona
 from app.domain.content_filter import strip_invisible_text
 from app.llm.providers import chat, PROVIDERS, DEFAULT_PROVIDER
 
@@ -144,9 +144,37 @@ def generate_single_active_message(
                 trigger_type=trigger_type,
             )
             db.add(msg)
+            session = (
+                db.query(ChatSession)
+                .filter(
+                    ChatSession.user_id == persona.user_id,
+                    ChatSession.persona_id == persona.id,
+                )
+                .order_by(ChatSession.created_at.desc(), ChatSession.id.desc())
+                .first()
+            )
+            chat_message = None
+            if session is not None:
+                chat_message = Message(
+                    session_id=session.id,
+                    user_id=persona.user_id,
+                    role="ai",
+                    content=reply,
+                    status="sent",
+                )
+                db.add(chat_message)
+            db.flush()
             db.commit()
             db.refresh(msg)
-            _push_msg_ws(persona.user_id, msg.id, persona.id, reply, trigger_type)
+            _push_msg_ws(
+                persona.user_id,
+                msg.id,
+                persona.id,
+                reply,
+                trigger_type,
+                session.id if session is not None else None,
+                chat_message.id if chat_message is not None else None,
+            )
 
         return reply
     except Exception as e:
@@ -236,18 +264,18 @@ def generate_active_messages(db: Session) -> dict:
             if not _is_lover_relationship(persona.persona_data):
                 continue
 
-            # 随机概率: 约 1/3 的概率发送（避免过于频繁）
-            if random.random() > 0.33:
+            # 每次扫描有 50% 概率发送，冷却窗口避免连续打扰用户。
+            if random.random() > 0.5:
                 continue
 
-            # 检查最近 3 小时内是否已发过恋人消息
+            # 同一恋人 1 小时内最多主动问候一次。
             recent_lover = (
                 db.query(ActiveMessage)
                 .filter(
                     ActiveMessage.user_id == persona.user_id,
                     ActiveMessage.persona_id == persona.id,
                     ActiveMessage.trigger_type == "lover_greeting",
-                    ActiveMessage.created_at >= now - timedelta(hours=3),
+                    ActiveMessage.created_at >= now - timedelta(hours=1),
                 )
                 .first()
             )
@@ -271,7 +299,23 @@ def generate_active_messages(db: Session) -> dict:
     return stats
 
 
-def _push_msg_ws(user_id: int, msg_id: int, persona_id: int, content: str, trigger_type: str) -> None:
+def _push_msg_ws(
+    user_id: int,
+    msg_id: int,
+    persona_id: int,
+    content: str,
+    trigger_type: str,
+    session_id: int | None = None,
+    chat_message_id: int | None = None,
+) -> None:
     from app.managers.connection_manager import push_active_message_nowait
 
-    push_active_message_nowait(user_id, msg_id, persona_id, content, trigger_type)
+    push_active_message_nowait(
+        user_id,
+        msg_id,
+        persona_id,
+        content,
+        trigger_type,
+        session_id,
+        chat_message_id,
+    )
