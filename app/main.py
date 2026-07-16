@@ -33,6 +33,7 @@ STATIC_DIR.mkdir(parents=True, exist_ok=True)
 (STATIC_DIR / "avatars").mkdir(parents=True, exist_ok=True)
 (STATIC_DIR / "chat-images").mkdir(parents=True, exist_ok=True)
 (STATIC_DIR / "chat-audio").mkdir(parents=True, exist_ok=True)
+(STATIC_DIR / "chat-videos").mkdir(parents=True, exist_ok=True)
 
 
 def _validate_runtime_security_config() -> None:

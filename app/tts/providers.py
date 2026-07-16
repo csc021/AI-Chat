@@ -22,6 +22,11 @@ VOICE_OPTIONS: tuple[VoiceOption, ...] = (
     VoiceOption("echo", "清爽男声", "echo", "年轻、清爽的男声"),
     VoiceOption("onyx", "沉稳男声", "onyx", "低沉、稳重的男声"),
     VoiceOption("fable", "叙事音色", "fable", "更适合讲述和安抚"),
+    VoiceOption("longxiaochun", "龙小淳", "longxiaochun", "阿里云自然女声"),
+    VoiceOption("longxiaoxia", "龙小夏", "longxiaoxia", "阿里云清亮女声"),
+    VoiceOption("longxiaocheng", "龙小诚", "longxiaocheng", "阿里云自然男声"),
+    VoiceOption("longxiaobai", "龙小白", "longxiaobai", "阿里云青年男声"),
+    VoiceOption("Cherry", "千问女声", "Cherry", "千问 Omni 官方示例音色"),
 )
 
 

@@ -19,10 +19,12 @@ from app.config import (
     MEDIA_MAX_AUDIO_DURATION_SECONDS,
     MEDIA_MAX_IMAGE_BYTES,
     MEDIA_MAX_IMAGE_PIXELS,
+    MEDIA_MAX_VIDEO_BYTES,
+    MEDIA_MAX_VIDEO_DURATION_SECONDS,
     MEDIA_UPLOAD_CHUNK_SIZE,
 )
 from app.image.gateway import ImageGateway, ImageGatewayError
-from app.infra.chat_media import CHAT_AUDIO_DIR, CHAT_IMAGE_DIR
+from app.infra.chat_media import CHAT_AUDIO_DIR, CHAT_IMAGE_DIR, CHAT_VIDEO_DIR
 from app.schemas import ImageUploadResponse, VoiceOptionResponse
 from app.tts.providers import list_voice_options
 from app.utils.auth import get_current_user
@@ -48,6 +50,12 @@ _AUDIO_MIMES = {
     ".opus": {"audio/ogg", "audio/opus"},
     ".wav": {"audio/wav", "audio/wave", "audio/x-wav"},
     ".webm": {"audio/webm"},
+}
+_VIDEO_MIMES = {
+    ".mp4": {"video/mp4"},
+    ".mov": {"video/quicktime", "video/mp4"},
+    ".webm": {"video/webm"},
+    ".mkv": {"video/x-matroska", "video/webm"},
 }
 
 
@@ -115,6 +123,31 @@ async def upload_chat_audio(
         final_path = CHAT_AUDIO_DIR / filename
         os.replace(raw_path, final_path)
         return ImageUploadResponse(url=f"/static/chat-audio/{filename}")
+    except MediaUploadError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    finally:
+        await file.close()
+        _unlink_quietly(raw_path)
+
+
+@router.post("/videos", response_model=ImageUploadResponse, status_code=201)
+async def upload_chat_video(
+    file: UploadFile = File(...),
+    user_id: int = Depends(get_current_user),
+):
+    content_type = (file.content_type or "").lower().split(";", 1)[0].strip()
+    if not content_type.startswith("video/"):
+        raise HTTPException(status_code=400, detail="仅支持视频文件")
+
+    raw_path = CHAT_VIDEO_DIR / f".{uuid.uuid4().hex}.upload"
+    try:
+        CHAT_VIDEO_DIR.mkdir(parents=True, exist_ok=True)
+        await _stream_upload(file, raw_path, MEDIA_MAX_VIDEO_BYTES, "视频")
+        extension = await asyncio.to_thread(_probe_video, raw_path, content_type)
+        filename = f"video_{user_id}_{uuid.uuid4().hex}{extension}"
+        final_path = CHAT_VIDEO_DIR / filename
+        os.replace(raw_path, final_path)
+        return ImageUploadResponse(url=f"/static/chat-videos/{filename}")
     except MediaUploadError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
     finally:
@@ -268,6 +301,65 @@ def _probe_audio(path: Path, content_type: str) -> str:
     return extension
 
 
+def _probe_video(path: Path, content_type: str) -> str:
+    payload = _ffprobe_payload(path, "视频")
+    streams = payload.get("streams") or []
+    video_streams = [item for item in streams if item.get("codec_type") == "video"]
+    if not video_streams:
+        raise MediaUploadError(400, "文件中未检测到视频流")
+    duration_values = [payload.get("format", {}).get("duration")]
+    duration_values.extend(item.get("duration") for item in video_streams)
+    durations: list[float] = []
+    for value in duration_values:
+        try:
+            parsed = float(value)
+        except (TypeError, ValueError):
+            continue
+        if parsed > 0:
+            durations.append(parsed)
+    if not durations:
+        raise MediaUploadError(400, "无法读取视频时长")
+    if max(durations) > MEDIA_MAX_VIDEO_DURATION_SECONDS:
+        raise MediaUploadError(413, "视频时长超过限制")
+
+    format_name = str(payload.get("format", {}).get("format_name") or "").lower()
+    extension = _video_extension(format_name)
+    if not extension or content_type not in _VIDEO_MIMES.get(extension, set()):
+        raise MediaUploadError(400, "视频 MIME 类型与文件内容不一致")
+    return extension
+
+
+def _ffprobe_payload(path: Path, label: str) -> dict:
+    command = [
+        MEDIA_FFPROBE_BINARY,
+        "-v",
+        "error",
+        "-show_entries",
+        "format=format_name,duration:stream=codec_type,codec_name,duration",
+        "-of",
+        "json",
+        str(path),
+    ]
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            check=False,
+            text=True,
+            timeout=MEDIA_FFPROBE_TIMEOUT_SECONDS,
+        )
+    except FileNotFoundError as exc:
+        raise MediaUploadError(503, f"{label}检查服务不可用") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise MediaUploadError(400, f"{label}文件检查超时") from exc
+    if result.returncode != 0:
+        raise MediaUploadError(400, f"{label}文件内容无效")
+    try:
+        return json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise MediaUploadError(400, f"{label}文件内容无效") from exc
+
+
 def _audio_extension(format_name: str, codecs: set[str]) -> str | None:
     formats = set(format_name.split(","))
     if "wav" in formats:
@@ -286,6 +378,19 @@ def _audio_extension(format_name: str, codecs: set[str]) -> str | None:
         return ".webm"
     if formats.intersection({"mov", "mp4", "m4a", "3gp", "3g2", "mj2"}):
         return ".m4a"
+    return None
+
+
+def _video_extension(format_name: str) -> str | None:
+    formats = set(format_name.split(","))
+    if "webm" in formats:
+        return ".webm"
+    if "matroska" in formats:
+        return ".mkv"
+    if "mov" in formats and "mp4" not in formats:
+        return ".mov"
+    if formats.intersection({"mov", "mp4", "m4a", "3gp", "3g2", "mj2"}):
+        return ".mp4"
     return None
 
 

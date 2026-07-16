@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import hmac
 import logging
-import os
 import re
 from datetime import timedelta
 from pathlib import Path
@@ -59,6 +58,8 @@ from app.domain.memory_affinity import (
     schedule_delayed_message,
 )
 from app.services.memory_service import MemoryService
+from app.services.capability_router import CapabilityRouter
+from app.services.context_builder import ContextBuilder
 from app.domain.prompt_engine import build_chat_messages
 from app.domain.sticker_service import resolve_sticker_reply
 from app.tts.gateway import TTSGateway, TTSGatewayError
@@ -88,6 +89,8 @@ class ChatService:
         self.db = db
         self.user_id = user_id
         self.llm_gateway = LLMGateway()
+        self.capability_router = CapabilityRouter(self.llm_gateway)
+        self.context_builder = ContextBuilder()
         self.tts_gateway = TTSGateway()
         self.image_gateway = ImageGateway()
         self.memory_service = MemoryService(db)
@@ -104,11 +107,12 @@ class ChatService:
             request_id = new_request_id()
         data.request_id = request_id
 
-        if data.message_type not in {"text", "image", "voice", "transfer"}:
+        if data.message_type not in {"text", "image", "voice", "video", "transfer"}:
             raise ChatServiceError(400, "不支持的消息类型", "BAD_MESSAGE_TYPE")
         is_image_message = data.message_type == "image" and bool(data.media_url)
         is_voice_message = data.message_type == "voice" and bool(data.media_url)
-        if not content and not is_image_message and not is_voice_message:
+        is_video_message = data.message_type == "video" and bool(data.media_url)
+        if not content and not is_image_message and not is_voice_message and not is_video_message:
             raise ChatServiceError(400, "消息内容不能为空", "EMPTY_MESSAGE")
         request_fingerprint = build_request_fingerprint(data, content)
 
@@ -648,7 +652,7 @@ class ChatService:
         if semantic_memory:
             memory_block += "\n【语义记忆】\n" + semantic_memory
         summary_block = self.summary_service.latest_summary_text(session.id)
-        image_summary, audio_summary = self._analyze_media(user_message)
+        image_summary, audio_summary, video_summary = self._analyze_media(user_message)
         capabilities = {"sticker", "transfer"}
         if self.tts_gateway.available:
             capabilities.add("voice")
@@ -670,6 +674,7 @@ class ChatService:
             message_type=user_message.message_type,
             image_summary=image_summary,
             audio_summary=audio_summary,
+            video_summary=video_summary,
             roleplay=bool(getattr(user_message, "roleplay_mode", payload.get("roleplay_mode", False))),
             assistant_capabilities=capabilities,
             requested_action=requested_action,
@@ -700,12 +705,14 @@ class ChatService:
             request_id=user_message.request_id,
         )
 
-    def _analyze_media(self, user_message: Message) -> tuple[str | None, str | None]:
-        if user_message.message_type not in {"image", "voice"} or not user_message.media_url:
-            return None, None
+    def _analyze_media(self, user_message: Message) -> tuple[str | None, str | None, str | None]:
+        if not self.capability_router.supports(user_message.message_type) or not user_message.media_url:
+            return self.context_builder.media_context(user_message.message_type, None).as_prompt_parts()
         if user_message.media_analysis_status == "completed" and user_message.media_analysis_text:
-            analysis = user_message.media_analysis_text
-            return (analysis, None) if user_message.message_type == "image" else (None, analysis)
+            return self.context_builder.media_context(
+                user_message.message_type,
+                user_message.media_analysis_text,
+            ).as_prompt_parts()
         try:
             asset = resolve_chat_media(
                 self.user_id,
@@ -723,16 +730,10 @@ class ChatService:
             )
             raise ChatServiceError(400, exc.message, exc.code) from exc
 
-        modality = "vision" if user_message.message_type == "image" else "audio"
-        provider = os.getenv("LLM_MULTIMODAL_PROVIDER") or os.getenv(
-            f"LLM_{modality.upper()}_FALLBACK_PROVIDER"
-        )
-        model = os.getenv(f"LLM_MULTIMODAL_{modality.upper()}_MODEL") or os.getenv(
-            f"LLM_{modality.upper()}_FALLBACK_MODEL"
-        )
+        selection = self.capability_router.selection_for(user_message.message_type)
         user_message.media_analysis_status = "processing"
-        user_message.media_analysis_provider = provider
-        user_message.media_analysis_model = model
+        user_message.media_analysis_provider = selection.provider
+        user_message.media_analysis_model = selection.model
         self.db.commit()
         logger.info(
             "media_analysis_started user_id=%s session_id=%s message_id=%s modality=%s provider=%s model=%s",
@@ -740,15 +741,16 @@ class ChatService:
             user_message.session_id,
             user_message.id,
             user_message.message_type,
-            provider,
-            model,
+            selection.provider,
+            selection.model,
         )
         try:
             with acquire_llm_slot(self.user_id):
-                if user_message.message_type == "image":
-                    analysis = self.llm_gateway.describe_image(asset, user_message.content)
-                else:
-                    analysis = self.llm_gateway.describe_audio(asset, user_message.content)
+                analysis = self.capability_router.analyze_media(
+                    user_message.message_type,
+                    asset,
+                    user_message.content,
+                )
         except LLMConcurrencyError as exc:
             logger.error(
                 "media_analysis_failed user_id=%s session_id=%s message_id=%s modality=%s error_code=%s",
@@ -772,7 +774,7 @@ class ChatService:
             )
             raise ChatServiceError(502, exc.message, exc.code) from exc
         if not analysis.strip():
-            code = "VISION_FAILED" if user_message.message_type == "image" else "AUDIO_TRANSCRIPTION_FAILED"
+            code = selection.empty_error_code
             user_message.media_analysis_status = "failed"
             self.db.commit()
             logger.error(
@@ -793,15 +795,14 @@ class ChatService:
             user_message.session_id,
             user_message.id,
             user_message.message_type,
-            provider,
-            model,
+            selection.provider,
+            selection.model,
             len(user_message.media_analysis_text),
         )
-        return (
-            (user_message.media_analysis_text, None)
-            if user_message.message_type == "image"
-            else (None, user_message.media_analysis_text)
-        )
+        return self.context_builder.media_context(
+            user_message.message_type,
+            user_message.media_analysis_text,
+        ).as_prompt_parts()
 
     def _complete_success(self, user_message_id: int, result_message_id: int) -> None:
         self.db.flush()
@@ -1003,6 +1004,8 @@ class ChatService:
             return content[:20] if content and content != "__IMAGE_ATTACHMENT__" else "图片"
         if message_type == "voice":
             return "语音"
+        if message_type == "video":
+            return content[:20] if content and content != "__VIDEO_ATTACHMENT__" else "视频"
         return content[:20]
 
     def save_assistant_reply(self, prepared: PreparedChat, reply: str) -> tuple[int | None, str, str, str | None]:
@@ -1041,12 +1044,12 @@ class ChatService:
             voice_id = self._resolve_ai_voice_id(prepared.persona, action.voice_id)
             try:
                 media_url = self.tts_gateway.synthesize(text=action.text, voice_id=voice_id)
+                content = self.tts_gateway.last_spoken_text or action.text
             except TTSGatewayError as exc:
                 status_code = 503 if exc.code == "AI_VOICE_UNAVAILABLE" else 502
                 raise ChatServiceError(status_code, exc.message, exc.code) from exc
             if not media_url:
                 raise ChatServiceError(502, "语音生成失败", "TTS_FAILED")
-            content = action.text
             message_type = "voice"
         elif action.kind is AssistantActionKind.IMAGE:
             try:

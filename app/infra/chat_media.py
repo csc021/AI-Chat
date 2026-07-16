@@ -9,12 +9,13 @@ from urllib.parse import unquote, urlsplit
 
 from PIL import Image, UnidentifiedImageError
 
-from app.config import MEDIA_MAX_AUDIO_BYTES, MEDIA_MAX_IMAGE_BYTES, MEDIA_MAX_IMAGE_PIXELS
+from app.config import MEDIA_MAX_AUDIO_BYTES, MEDIA_MAX_IMAGE_BYTES, MEDIA_MAX_IMAGE_PIXELS, MEDIA_MAX_VIDEO_BYTES
 
 
 STATIC_DIR = Path(__file__).resolve().parents[2] / "static"
 CHAT_IMAGE_DIR = STATIC_DIR / "chat-images"
 CHAT_AUDIO_DIR = STATIC_DIR / "chat-audio"
+CHAT_VIDEO_DIR = STATIC_DIR / "chat-videos"
 
 _IMAGE_FORMATS = {
     "JPEG": (".jpg", "image/jpeg"),
@@ -31,6 +32,12 @@ _AUDIO_TYPES = {
     ".opus": "audio/ogg",
     ".wav": "audio/wav",
     ".webm": "audio/webm",
+}
+_VIDEO_TYPES = {
+    ".mp4": "video/mp4",
+    ".mov": "video/quicktime",
+    ".webm": "video/webm",
+    ".mkv": "video/x-matroska",
 }
 
 
@@ -57,7 +64,7 @@ def resolve_chat_media(user_id: int, message_type: str, media_url: str) -> Media
     """Resolve an uploaded media URL to a verified, user-owned local file."""
     if not isinstance(user_id, int) or isinstance(user_id, bool) or user_id <= 0:
         raise ChatMediaError("无效的媒体所有者")
-    if message_type not in {"image", "voice"}:
+    if message_type not in {"image", "voice", "video"}:
         raise ChatMediaError("不支持的媒体消息类型")
     if not isinstance(media_url, str) or not media_url:
         raise ChatMediaError("媒体地址不能为空")
@@ -75,13 +82,20 @@ def resolve_chat_media(user_id: int, message_type: str, media_url: str) -> Media
         url_prefix = "/static/chat-images/"
         filename_pattern = re.compile(rf"chat_{user_id}_[0-9a-f]{{32}}\.(?:jpg|png|webp)")
         max_bytes = MEDIA_MAX_IMAGE_BYTES
-    else:
+    elif message_type == "voice":
         directory = CHAT_AUDIO_DIR
         url_prefix = "/static/chat-audio/"
         filename_pattern = re.compile(
             rf"voice_{user_id}_[0-9a-f]{{32}}\.(?:aac|amr|flac|m4a|mp3|ogg|opus|wav|webm)"
         )
         max_bytes = MEDIA_MAX_AUDIO_BYTES
+    else:
+        directory = CHAT_VIDEO_DIR
+        url_prefix = "/static/chat-videos/"
+        filename_pattern = re.compile(
+            rf"video_{user_id}_[0-9a-f]{{32}}\.(?:mp4|mov|webm|mkv)"
+        )
+        max_bytes = MEDIA_MAX_VIDEO_BYTES
 
     if not parsed.path.startswith(url_prefix):
         raise ChatMediaError("媒体目录与消息类型不匹配")
@@ -107,8 +121,10 @@ def resolve_chat_media(user_id: int, message_type: str, media_url: str) -> Media
 
     if message_type == "image":
         mime_type = _verify_image(resolved)
-    else:
+    elif message_type == "voice":
         mime_type = _verify_audio_header(resolved)
+    else:
+        mime_type = _verify_video_header(resolved)
     return MediaAsset(
         path=resolved,
         mime_type=mime_type,
@@ -153,4 +169,21 @@ def _verify_audio_header(path: Path) -> str:
     }.get(ext, False)
     if not valid:
         raise ChatMediaError("音频格式与文件内容不一致")
+    return mime_type
+
+
+def _verify_video_header(path: Path) -> str:
+    ext = path.suffix.lower()
+    mime_type = _VIDEO_TYPES.get(ext)
+    if not mime_type:
+        raise ChatMediaError("不支持的视频格式")
+    header = path.read_bytes()[:64]
+    if ext in {".mp4", ".mov"}:
+        valid = len(header) >= 12 and header[4:8] == b"ftyp"
+    elif ext == ".webm" or ext == ".mkv":
+        valid = header.startswith(b"\x1aE\xdf\xa3")
+    else:
+        valid = False
+    if not valid:
+        raise ChatMediaError("视频格式与文件内容不一致")
     return mime_type
