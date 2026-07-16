@@ -668,7 +668,7 @@ class ChatService:
             history=history,
             user_msg=user_message.content,
             memory_block=memory_block,
-            affinity_block=affinity_instruction(affinity_score),
+            affinity_block=affinity_instruction(affinity_score, persona),
             summary_block=summary_block,
             media_url=user_message.media_url,
             message_type=user_message.message_type,

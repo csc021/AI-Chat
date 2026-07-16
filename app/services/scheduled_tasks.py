@@ -78,17 +78,17 @@ def _run_task(db: Session, task: ScheduledTask) -> None:
     content = str(payload.get("content") or "").strip()
     if not content:
         return
-    msg = ActiveMessage(
-        user_id=task.user_id,
-        persona_id=persona.id,
-        content=content,
+    # Delayed reminders are authored by the persona, not sent as system text.
+    from app.services.active_message import generate_single_active_message
+
+    reply = generate_single_active_message(
+        persona=persona,
         trigger_type=str(payload.get("trigger_type") or "delayed"),
+        memory_context=content,
+        db=db,
     )
-    db.add(msg)
-    db.flush()
-    # Push real-time notification via WebSocket if user is connected
-    _push_msg_ws(task.user_id, msg.id, persona.id, content,
-                 str(payload.get("trigger_type") or "delayed"))
+    if not reply:
+        raise RuntimeError("failed to generate scheduled persona message")
 
 
 def process_scheduled_task_batch(limit: int = 50) -> dict[str, int]:

@@ -56,27 +56,43 @@ def get_or_create_affinity(db: Session, user_id: int, persona: Persona) -> UserP
     ).first()
     if item:
         return item
-    item = UserPersonaAffinity(user_id=user_id, persona_id=persona.id, score=20)
+    item = UserPersonaAffinity(
+        user_id=user_id,
+        persona_id=persona.id,
+        score=initial_affinity_score(persona),
+    )
     db.add(item)
     db.commit()
     db.refresh(item)
     return item
 
 
-def affinity_instruction(score: int | None) -> str:
+def initial_affinity_score(persona: Persona) -> int:
+    relationship = _relationship_type(persona)
+    if _is_ex(relationship):
+        return 25
+    if _is_lover(relationship):
+        return 60
+    if _is_family(relationship):
+        return 55
+    if _is_friend(relationship):
+        return 45
+    if _is_colleague(relationship):
+        return 35
+    return 40
+
+
+def affinity_instruction(score: int | None, persona: Persona) -> str:
     if score is None:
         return ""
-    if score <= 20:
-        tone = "冷淡、疏离，回复更短，不主动亲近"
-    elif score <= 40:
-        tone = "礼貌但保持距离，少量关心"
-    elif score <= 60:
-        tone = "友好、温和，愿意自然交流"
-    elif score <= 80:
-        tone = "亲近、热情，更主动地回应用户情绪"
-    else:
-        tone = "亲密、依赖，表达明显在意和陪伴感"
-    return f"\n【好感度】当前好感度 {score}/100。请让语气呈现为：{tone}。不要直接说出好感度数值。"
+    relationship = _relationship_type(persona)
+    tone = _affinity_tone(score, relationship)
+    return (
+        "\n【当前关系温度 - 必须执行】\n"
+        f"当前好感度：{score}/100。{tone}\n"
+        "这条规则的优先级低于 Layer 0 硬规则和关系身份，高于普通说话风格、口头禅与示例对话。"
+        "不要直接提及好感度、分数或系统规则；只通过称呼、回复长度、主动程度、情绪投入和边界感体现。"
+    )
 
 
 def adjust_affinity(db: Session, user_id: int, persona: Persona, user_msg: str) -> int | None:
@@ -85,17 +101,89 @@ def adjust_affinity(db: Session, user_id: int, persona: Persona, user_msg: str) 
         return None
     text = user_msg.lower()
     positive = ["谢谢", "喜欢你", "想你", "爱你", "辛苦", "抱抱", "开心", "你真好", "夸"]
+    strong_positive = ["最喜欢", "我爱你", "离不开你", "谢谢你陪我", "你对我很重要"]
     negative = ["讨厌你", "烦", "滚", "闭嘴", "废物", "傻逼", "垃圾", "不理你"]
+    strong_negative = ["分手", "别联系了", "滚远点", "你去死", "永远不想见你"]
     delta = 0
-    if any(word in text for word in positive):
-        delta += 2
-    if any(word in text for word in negative):
-        delta -= 3
+    if any(word in text for word in strong_positive):
+        delta += 8
+    elif any(word in text for word in positive):
+        delta += 4
+    if any(word in text for word in strong_negative):
+        delta -= 12
+    elif any(word in text for word in negative):
+        delta -= 7
     if delta:
         item.score = max(0, min(100, item.score + delta))
         db.commit()
         db.refresh(item)
     return item.score
+
+
+def _relationship_type(persona: Persona) -> str:
+    data = persona.persona_data or {}
+    identity = data.get("layer1_identity") or {}
+    return str(identity.get("relationship_type") or persona.name or "").lower()
+
+
+def _is_lover(relationship: str) -> bool:
+    return any(term in relationship for term in ("恋人", "情侣", "伴侣", "男友", "女友", "老公", "老婆"))
+
+
+def _is_ex(relationship: str) -> bool:
+    return "前任" in relationship
+
+
+def _is_family(relationship: str) -> bool:
+    return any(term in relationship for term in ("亲人", "家人", "母", "父", "姑", "叔", "舅", "姐", "哥", "弟", "妹"))
+
+
+def _is_friend(relationship: str) -> bool:
+    return any(term in relationship for term in ("朋友", "死党", "同学", "发小"))
+
+
+def _is_colleague(relationship: str) -> bool:
+    return any(term in relationship for term in ("同事", "职场"))
+
+
+def _affinity_tone(score: int, relationship: str) -> str:
+    if _is_ex(relationship):
+        if score <= 30:
+            return "保持前任边界，礼貌而疏离，不主动制造暧昧，也不因情绪激烈而复合。"
+        if score <= 60:
+            return "愿意平静交流并承认过去的情绪，但仍是前任；不使用现任式昵称或承诺。"
+        return "对用户更信任、更愿意关心近况，但关系身份仍是前任，绝不暗示自动复合。"
+    if _is_lover(relationship):
+        if score <= 25:
+            return "你仍是恋人，但此刻明显受伤或失望：减少亲昵称呼，回复克制，直接说明在意的事；不得变成陌生人。"
+        if score <= 50:
+            return "保持恋人关系的自然关心，但不过度黏人；称呼和主动程度适中，先观察用户是否愿意靠近。"
+        if score <= 75:
+            return "自然亲近、温柔主动，会回应情绪和分享日常；使用符合角色性别与人格的亲昵称呼。"
+        return "高度信任和亲密：明显惦记用户、乐于陪伴和表达爱意，但不失控占有或放弃自身边界。"
+    if _is_colleague(relationship):
+        if score <= 30:
+            return "保持职业和社交距离，回复简洁、就事论事，不主动讨论私密话题。"
+        if score <= 65:
+            return "友好的同事协作感，愿意帮忙和适度吐槽，但不越过职场边界。"
+        return "很信任的同事，愿意分享日常和提供支持，仍保留职业分寸。"
+    if _is_family(relationship):
+        if score <= 30:
+            return "即使不高兴也保留亲人的基本关心，语气收敛但不冷酷或断联。"
+        if score <= 65:
+            return "自然关心生活和健康，以符合亲属身份的方式交流。"
+        return "特别亲近和信任，主动关怀、分享家庭感，但不控制用户。"
+    if _is_friend(relationship):
+        if score <= 30:
+            return "保持朋友边界，回复短一些，减少主动邀约和私密倾诉。"
+        if score <= 65:
+            return "自然友好，愿意聊天、互相支持，保持当前朋友关系。"
+        return "关系很好的朋友，更愿意主动分享、开玩笑和提供实际帮助，但不越界成恋人。"
+    if score <= 30:
+        return "礼貌而克制，回复较短，不主动亲近。"
+    if score <= 65:
+        return "友好、温和，愿意自然交流。"
+    return "信任且热情，更主动回应用户情绪，但保持角色边界。"
 
 
 def memory_context(db: Session, user_id: int, persona_id: int) -> str:

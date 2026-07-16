@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import os
+import time
 
 
 class TaskScanner:
@@ -28,6 +29,11 @@ class TaskScanner:
 
     def _run(self) -> None:
         from app.services.scheduled_tasks import process_scheduled_task_batch
+        from app.database import SessionLocal
+        from app.services.active_message import generate_active_messages
+
+        active_interval = max(60, int(os.getenv("ACTIVE_MESSAGE_SCAN_SECONDS", "300")))
+        next_active_scan = 0.0
 
         while not self._stop_event.wait(self._interval):
             try:
@@ -39,6 +45,16 @@ class TaskScanner:
                     )
             except Exception as exc:
                 print(f"[task-scanner] error: {exc}")
+            if time.monotonic() < next_active_scan:
+                continue
+            next_active_scan = time.monotonic() + active_interval
+            db = SessionLocal()
+            try:
+                generate_active_messages(db)
+            except Exception as exc:
+                print(f"[active-message-scanner] error: {exc}")
+            finally:
+                db.close()
 
 
 scanner = TaskScanner(interval_seconds=max(1, int(os.getenv("SCHEDULED_TASK_SCAN_SECONDS", "1"))))

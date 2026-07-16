@@ -43,6 +43,11 @@ def _is_lover_relationship(persona_data: dict | None) -> bool:
             if kw in flat_relationship:
                 return True
 
+    identity = persona_data.get("layer1_identity", {})
+    identity_relationship = identity.get("relationship_type", "") if isinstance(identity, dict) else ""
+    if isinstance(identity_relationship, str):
+        return any(kw in identity_relationship for kw in LOVER_KEYWORDS)
+
     return False
 
 
@@ -69,7 +74,8 @@ def _build_active_message_prompt(
         personality = persona_data.get("layer3_personality", "") or persona_data.get("personality", "")
 
     trigger_desc = {
-        "reminder": f"你和用户有一个约定提醒事项需要提出。提醒内容: {memory_context}",
+        "reminder": f"你记得和用户有关的一件事，现在适合自然提起。相关内容: {memory_context}",
+        "delayed": f"用户之前拜托你在现在这个时间提醒他。提醒内容: {memory_context}",
         "lover_greeting": "你是用户的恋人，你想主动关心一下用户，发一条温暖、亲切的问候消息",
     }.get(trigger_type, "你想主动和用户说点什么")
 
@@ -86,7 +92,7 @@ def _build_active_message_prompt(
 要求:
 1. 严格以「{persona_name}」的口吻说话
 2. 消息长度控制在 1-3 句话，像真实聊天一样自然简短
-3. 不要出现"提醒你"、"通知你"等系统化用语
+3. 不要出现"提醒你"、"通知你"等系统化用语，要像角色自己记得这件事后自然开口
 4. 用口语化、生活化的语言
 5. 不要加任何前缀、标签或角色名标注
 6. 直接输出消息内容，不要有任何额外说明
@@ -166,6 +172,7 @@ def generate_active_messages(db: Session) -> dict:
                 MemoryEvent.event_type == "key_event",
                 MemoryEvent.event_time.isnot(None),
                 MemoryEvent.event_time <= now,
+                MemoryEvent.reminded_at.is_(None),
                 MemoryEvent.confirmed == True,
             )
             .all()
@@ -205,6 +212,8 @@ def generate_active_messages(db: Session) -> dict:
                 db=db,
             )
             if result:
+                reminder.reminded_at = now
+                db.commit()
                 stats["reminders_generated"] += 1
             else:
                 stats["errors"] += 1

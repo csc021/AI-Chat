@@ -132,6 +132,7 @@ class MemoryEvent(Base):
     title = Column(String(120), nullable=False)
     description = Column(Text, nullable=True)
     event_time = Column(DateTime, nullable=True)
+    reminded_at = Column(DateTime, nullable=True)
     importance = Column(Integer, default=3)
     ai_generated = Column(Boolean, default=False)
     confirmed = Column(Boolean, default=True)
