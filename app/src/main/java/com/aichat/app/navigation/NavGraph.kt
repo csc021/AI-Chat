@@ -42,7 +42,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.navigation.NavHostController
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
@@ -80,6 +80,13 @@ sealed class Screen(val route: String) {
     }
 }
 
+private fun NavHostController.navigateOneLevel(route: String) {
+    if (currentBackStackEntry?.destination?.route == route) return
+    navigate(route) {
+        launchSingleTop = true
+    }
+}
+
 @Composable
 private fun ProfileContent(
     navController: NavHostController,
@@ -87,7 +94,7 @@ private fun ProfileContent(
     onThemeModeChanged: (String) -> Unit,
     onGoBack: () -> Unit
 ) {
-    val profileViewModel: ProfileViewModel = viewModel()
+    val profileViewModel: ProfileViewModel = hiltViewModel()
     val uiState by profileViewModel.uiState.collectAsState()
 
     LaunchedEffect(uiState.accountDeleted) {
@@ -149,11 +156,11 @@ private fun ProfileContent(
             onThemeModeChanged(profileViewModel.onThemeConfirm())
         },
         onThemeDismiss = profileViewModel::onThemeDismiss,
-        onApiSettingsClick = { navController.navigate(Screen.ApiSettings.route) },
+        onApiSettingsClick = { navController.navigateOneLevel(Screen.ApiSettings.route) },
         onApiKeyChange = profileViewModel::onApiKeyChange,
         onApiSave = profileViewModel::onApiSave,
         onApiDismiss = profileViewModel::onApiDismiss,
-        onFavoritesClick = { navController.navigate(Screen.Favorites.route) },
+        onFavoritesClick = { navController.navigateOneLevel(Screen.Favorites.route) },
         onFavoritesDismiss = profileViewModel::onFavoritesDismiss,
         onNotificationsClick = profileViewModel::onNotificationsClick,
         onNotificationsDismiss = profileViewModel::onNotificationsDismiss,
@@ -172,8 +179,8 @@ private fun ProfileContent(
         onSubmitFeedback = profileViewModel::submitFeedback,
         onAvatarSelected = profileViewModel::onAvatarSelected,
         onGoBack = onGoBack,
-        onChatHistoryClick = { navController.navigate(Screen.ChatHistory.route) },
-        onAboutClick = { navController.navigate(Screen.About.route) },
+        onChatHistoryClick = { navController.navigateOneLevel(Screen.ChatHistory.route) },
+        onAboutClick = { navController.navigateOneLevel(Screen.About.route) },
         onLogout = {
             authViewModel.logout()
             navController.navigate(Screen.Login.route) {
@@ -206,7 +213,7 @@ fun AppNavGraph(
     onThemeModeChanged: (String) -> Unit = {}
 ) {
     val authState by authViewModel.uiState.collectAsState()
-    val chatViewModel: ChatViewModel = viewModel()
+    val chatViewModel: ChatViewModel = hiltViewModel()
 
     // Global session expired handler — redirect to login
     LaunchedEffect(authState.isLoggedIn) {
@@ -256,10 +263,10 @@ fun AppNavGraph(
                 onTermsAgreedChange = authViewModel::onLoginTermsAgreedChange,
                 onLogin = authViewModel::login,
                 onGoRegister = {
-                    navController.navigate(Screen.Register.route)
+                    navController.navigateOneLevel(Screen.Register.route)
                 },
                 onGoForgotPassword = {
-                    navController.navigate(Screen.ForgotPassword.route)
+                    navController.navigateOneLevel(Screen.ForgotPassword.route)
                 }
             )
         }
@@ -405,7 +412,7 @@ fun AppNavGraph(
                     ) { tab ->
                         when (tab) {
                             MainTab.Home -> {
-                                val personaViewModel: PersonaViewModel = viewModel()
+                                val personaViewModel: PersonaViewModel = hiltViewModel()
                                 val uiState by personaViewModel.uiState.collectAsState()
                                 val lifecycleOwner = LocalLifecycleOwner.current
 
@@ -456,7 +463,7 @@ fun AppNavGraph(
                                     onPersonaClick = personaViewModel::onPersonaClicked,
                                     onDeletePersona = personaViewModel::deletePersona,
                                     onUploadClick = {
-                                        navController.navigate(Screen.Upload.route)
+                                        navController.navigateOneLevel(Screen.Upload.route)
                                     },
                                     onShowPresets = personaViewModel::loadPresets,
                                     onCreateFromPreset = personaViewModel::createFromPreset,
@@ -488,7 +495,7 @@ fun AppNavGraph(
 
         // ========== Upload (Create Persona) ==========
         composable(Screen.Upload.route) {
-            val uploadViewModel: UploadViewModel = viewModel()
+            val uploadViewModel: UploadViewModel = hiltViewModel()
             val uiState by uploadViewModel.uiState.collectAsState()
             val context = LocalContext.current
 
@@ -565,7 +572,7 @@ fun AppNavGraph(
 
         // ========== Favorites ==========
         composable(Screen.Favorites.route) {
-            val favoritesViewModel: FavoritesViewModel = viewModel()
+            val favoritesViewModel: FavoritesViewModel = hiltViewModel()
             val uiState by favoritesViewModel.uiState.collectAsState()
             FavoritesScreen(
                 query = uiState.query,
@@ -578,7 +585,7 @@ fun AppNavGraph(
 
         // ========== API Settings ==========
         composable(Screen.ApiSettings.route) {
-            val apiSettingsViewModel: ApiSettingsViewModel = viewModel()
+            val apiSettingsViewModel: ApiSettingsViewModel = hiltViewModel()
             val uiState by apiSettingsViewModel.uiState.collectAsState()
             ApiSettingsScreen(
                 state = uiState,
@@ -611,7 +618,7 @@ fun AppNavGraph(
         ) { backStackEntry ->
             val personaId = backStackEntry.arguments?.getInt("personaId") ?: 0
             val personaName = backStackEntry.arguments?.getString("personaName") ?: ""
-            val memoryViewModel: MemoryManagementViewModel = viewModel()
+            val memoryViewModel: MemoryManagementViewModel = hiltViewModel()
             val uiState by memoryViewModel.uiState.collectAsState()
             LaunchedEffect(personaId, personaName) {
                 memoryViewModel.init(personaId, personaName)
@@ -721,7 +728,7 @@ fun AppNavGraph(
                 onClearBackground = chatViewModel::clearBackground,
                 onToggleFavorite = chatViewModel::toggleFavorite,
                 onMemoryManagementClick = {
-                    navController.navigate(Screen.MemoryManagement.createRoute(personaId, personaName))
+                    navController.navigateOneLevel(Screen.MemoryManagement.createRoute(personaId, personaName))
                 },
                 onTransferSend = chatViewModel::sendTransfer,
                 onTransferAccept = chatViewModel::acceptTransfer,

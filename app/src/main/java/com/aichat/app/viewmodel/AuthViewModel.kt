@@ -4,6 +4,7 @@ import android.app.Application
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import dagger.hilt.android.lifecycle.HiltViewModel
 import com.aichat.app.data.api.RetrofitClient
 import com.aichat.app.data.repository.AuthRepository
 import com.aichat.app.data.repository.TokenManager
@@ -12,6 +13,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import javax.inject.Inject
 
 data class AuthUiState(
     val isLoggedIn: Boolean = false,
@@ -31,12 +33,14 @@ data class AuthUiState(
     val resetMessage: String? = null
 )
 
-class AuthViewModel(application: Application) : AndroidViewModel(application) {
+@HiltViewModel
+class AuthViewModel @Inject constructor(
+    application: Application,
+    private val authRepository: AuthRepository,
+    private val userRepository: UserRepository,
+    private val tokenManager: TokenManager,
+) : AndroidViewModel(application) {
     private val logTag = "SessionChain"
-
-    private val authRepository = AuthRepository()
-    private val userRepository = UserRepository()
-    private val tokenManager = TokenManager(application)
 
     private val _uiState = MutableStateFlow(AuthUiState())
     val uiState: StateFlow<AuthUiState> = _uiState.asStateFlow()

@@ -114,14 +114,10 @@ data class FeedbackRequest(
     @SerializedName("content") val content: String
 )
 
-// ==================== Balance / Recharge ====================
+// ==================== Balance ====================
 
 data class BalanceResponse(
     @SerializedName("balance") val balance: Int
-)
-
-data class RechargeRequest(
-    @SerializedName("code") val code: String
 )
 
 // ==================== Legal Content ====================

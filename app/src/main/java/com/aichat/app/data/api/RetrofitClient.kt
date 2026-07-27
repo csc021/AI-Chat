@@ -100,7 +100,7 @@ object RetrofitClient {
 
     val apiService: ApiService by lazy {
         Retrofit.Builder()
-            .baseUrl(BuildConfig.BASE_URL)
+            .baseUrl("${BuildConfig.BASE_URL.trimEnd('/')}/api/v1/")
             .client(okHttpClient)
             .addConverterFactory(GsonConverterFactory.create())
             .build()
@@ -108,10 +108,12 @@ object RetrofitClient {
     }
 
     private fun shouldRefresh(path: String): Boolean {
-        return path != "/auth/login" && path != "/auth/register" && path != "/auth/refresh"
+        return !path.endsWith("/auth/login") &&
+            !path.endsWith("/auth/register") &&
+            !path.endsWith("/auth/refresh")
     }
 
-    private fun refreshAccessTokenBlocking(): String? = synchronized(refreshLock) {
+    fun refreshAccessTokenBlocking(): String? = synchronized(refreshLock) {
         val refresh = SessionManager.getRefreshTokenSync().takeUnless { it.isNullOrBlank() } ?: return@synchronized null
         return@synchronized try {
             val body = JSONObject()
@@ -119,7 +121,7 @@ object RetrofitClient {
                 .toString()
                 .toRequestBody("application/json".toMediaType())
             val request = Request.Builder()
-                .url(requireNotNull(BackendUrlResolver.resolve("/auth/refresh")))
+                .url(requireNotNull(BackendUrlResolver.resolve("/api/v1/auth/refresh")))
                 .post(body)
                 .header("Accept", "application/json")
                 .build()

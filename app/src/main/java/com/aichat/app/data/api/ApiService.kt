@@ -142,13 +142,10 @@ interface ApiService {
     @POST("user/me/feedback")
     suspend fun submitFeedback(@Body request: FeedbackRequest): Response<ComplaintResponse>
 
-    // ==================== Balance / Recharge ====================
+    // ==================== Balance ====================
 
     @GET("user/me/balance")
     suspend fun getBalance(): Response<BalanceResponse>
-
-    @POST("user/me/recharge")
-    suspend fun recharge(@Body request: RechargeRequest): Response<BalanceResponse>
 
     // ==================== Legal ====================
 

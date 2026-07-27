@@ -19,36 +19,24 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.aichat.app.data.chat.repository.ChatRepository
 import com.aichat.app.data.model.SessionBrief
 import com.aichat.app.ui.theme.*
-import kotlinx.coroutines.launch
+import com.aichat.app.viewmodel.ChatHistoryViewModel
+import androidx.hilt.navigation.compose.hiltViewModel
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChatHistoryScreen(
     onSessionClick: (Int, Int, String) -> Unit = { _, _, _ -> },
-    onGoBack: () -> Unit
+    onGoBack: () -> Unit,
+    viewModel: ChatHistoryViewModel = hiltViewModel(),
 ) {
-    var sessions by remember { mutableStateOf<List<SessionBrief>>(emptyList()) }
-    var isLoading by remember { mutableStateOf(true) }
-    var error by remember { mutableStateOf<String?>(null) }
+    val uiState by viewModel.uiState.collectAsState()
+    val sessions = uiState.sessions
+    val isLoading = uiState.isLoading
+    val error = uiState.error
     var sessionToDelete by remember { mutableStateOf<SessionBrief?>(null) }
     var showDeleteDialog by remember { mutableStateOf(false) }
-    val coroutineScope = rememberCoroutineScope()
-    val chatRepository = remember { ChatRepository() }
-
-    fun loadSessions() {
-        coroutineScope.launch {
-            isLoading = true
-            chatRepository.getSessions().fold(
-                onSuccess = { sessions = it; isLoading = false },
-                onFailure = { error = it.message; isLoading = false }
-            )
-        }
-    }
-
-    LaunchedEffect(Unit) { loadSessions() }
 
     DarkPurpleBackground {
         Column(Modifier.fillMaxSize()) {
@@ -73,7 +61,7 @@ fun ChatHistoryScreen(
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(error!!, color = MirrorError, fontSize = 14.sp)
                         Spacer(Modifier.height(8.dp))
-                        TextButton(onClick = { loadSessions() }) { Text("重试") }
+                        TextButton(onClick = viewModel::loadSessions) { Text("重试") }
                     }
                 }
             } else if (sessions.isEmpty()) {
@@ -89,7 +77,7 @@ fun ChatHistoryScreen(
                     contentPadding = PaddingValues(horizontal = 20.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    items(sessions.sortedByDescending { it.createdAt }, key = { it.id }) { session ->
+                    items(sessions, key = { it.id }) { session ->
                         GlassCard(modifier = Modifier.fillMaxWidth().clickable {
                             onSessionClick(session.id, session.personaId, session.personaName.ifBlank { session.title })
                         }, contentPadding = PaddingValues(16.dp)) {
@@ -134,12 +122,7 @@ fun ChatHistoryScreen(
                 TextButton(onClick = {
                     val s = sessionToDelete
                     if (s != null) {
-                        coroutineScope.launch {
-                            chatRepository.deleteSession(s.id).fold(
-                                onSuccess = { loadSessions() },
-                                onFailure = { error = it.message }
-                            )
-                        }
+                        viewModel.deleteSession(s.id)
                     }
                     showDeleteDialog = false; sessionToDelete = null
                 }, colors = ButtonDefaults.textButtonColors(contentColor = MirrorError)) { Text("删除") }

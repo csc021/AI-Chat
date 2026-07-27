@@ -82,6 +82,7 @@ class ChatPreferenceStore(context: Context) {
             ?: emptySet()
     }
 
+    @Synchronized
     fun toggleFavorite(message: ChatMessage): Set<String> {
         val key = favoriteKey(message)
         val current = prefs.getStringSet("favorite_messages", emptySet())?.toMutableSet() ?: mutableSetOf()
@@ -93,8 +94,8 @@ class ChatPreferenceStore(context: Context) {
             val content = message.content.replace("\t", " ").replace("\n", "\\n")
             current.add("$key\t$role\t$content")
         }
-        prefs.edit().putStringSet("favorite_messages", current).apply()
-        return favoriteKeys()
+        prefs.edit().putStringSet("favorite_messages", current.toSet()).commit()
+        return current.mapNotNull { it.substringBefore("\t").takeIf(String::isNotBlank) }.toSet()
     }
 
     fun notificationsEnabled(): Boolean = prefs.getBoolean("notifications_enabled", true)

@@ -1,8 +1,11 @@
 package com.aichat.app.domain.chat.model
 
+import androidx.compose.runtime.Immutable
+
 /** Domain-level message status independent of transport. */
 enum class MessageStatus { SENDING, SENT, FAILED, CANCELLED }
 
+@Immutable
 data class Conversation(
     val id: Int,
     val personaId: Int,
@@ -12,6 +15,7 @@ data class Conversation(
     val messageCount: Int = 0
 )
 
+@Immutable
 data class ChatMessage(
     val role: String,
     val content: String,

@@ -10,6 +10,7 @@ import android.net.NetworkRequest
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.compose.runtime.Immutable
 import com.aichat.app.chat.ChatWebSocketClient
 import com.aichat.app.chat.ChatWebSocketListener
 import com.aichat.app.chat.ChatTransportError
@@ -17,13 +18,11 @@ import com.aichat.app.chat.ChatWsEvent
 import com.aichat.app.core.network.BackendUrlResolver
 import com.aichat.app.chat.WsState
 import com.aichat.app.data.chat.local.ChatPreferenceStore
-import com.aichat.app.data.chat.repository.ChatRepository
-import com.aichat.app.data.local.AppDatabase
+import com.aichat.app.data.chat.repository.IChatRepository
+import com.aichat.app.data.local.ChatDao
 import com.aichat.app.data.local.LocalMessageEntity
-import com.aichat.app.data.local.LocalSessionEntity
 import com.aichat.app.data.model.ChatMessage
 import com.aichat.app.data.model.ActiveMessageItem
-import com.aichat.app.data.model.InputAssistRequest
 import com.aichat.app.data.model.SessionBrief
 import com.aichat.app.data.repository.PersonaRepository
 import com.aichat.app.data.repository.ApiException
@@ -44,6 +43,7 @@ import com.aichat.app.domain.chat.recoveryDecision
 import com.aichat.app.domain.chat.shouldKeepReconciling
 import com.aichat.app.domain.chat.usecase.SendMessageUseCase
 import com.aichat.app.notification.NotificationHelper
+import com.aichat.app.monitoring.AppTelemetry
 import coil.ImageLoader
 import coil.request.ImageRequest
 import coil.request.SuccessResult
@@ -53,13 +53,13 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import okhttp3.MediaType.Companion.toMediaTypeOrNull
-import okhttp3.MultipartBody
-import okhttp3.RequestBody.Companion.asRequestBody
 import org.json.JSONObject
 import java.io.File
 import java.util.UUID
+import javax.inject.Inject
+import dagger.hilt.android.lifecycle.HiltViewModel
 
+@Immutable
 data class ChatUiState(
     val personaId: Int = 0,
     val personaName: String = "",
@@ -82,25 +82,37 @@ data class ChatUiState(
     val unreadActiveCount: Int = 0
 )
 
-class ChatViewModel(application: Application) : AndroidViewModel(application) {
+@HiltViewModel
+class ChatViewModel @Inject constructor(
+    application: Application,
+    private val chatRepository: IChatRepository,
+    private val personaRepository: PersonaRepository,
+    private val userRepository: UserRepository,
+    private val tokenManager: TokenManager,
+    private val chatPreferences: ChatPreferenceStore,
+    private val chatDao: ChatDao,
+    private val sendMessageUseCase: SendMessageUseCase,
+    private val chatSessionCoordinator: ChatSessionCoordinator,
+    private val chatMessageCoordinator: ChatMessageCoordinator,
+    private val chatMediaCoordinator: ChatMediaCoordinator,
+    private val wsClient: ChatWebSocketClient,
+    private val imageLoader: ImageLoader,
+    private val telemetry: AppTelemetry,
+) : AndroidViewModel(application) {
     private val logTag = "SessionChain"
 
-    private val chatRepository = ChatRepository()
-    private val personaRepository = PersonaRepository()
-    private val userRepository = UserRepository()
-    private val tokenManager = TokenManager(application)
-    private val chatPreferences = ChatPreferenceStore(application)
-    private val chatDao = AppDatabase.get(application).chatDao()
-    private val sendMessageUseCase = SendMessageUseCase(chatRepository, chatDao)
     private var streamingJob: Job? = null
-    private var heartbeatJob: Job? = null
     private var streamingTimeoutJob: Job? = null
     private var ackTimeoutJob: Job? = null
     private var reconciliationJob: Job? = null
     private var reconciliationOwner: String? = null
     private var isNetworkAvailable = true
-    private val wsClient = ChatWebSocketClient.getInstance(viewModelScope) { SessionManager.getAccessTokenSync() }
-    private val conversationStates = mutableMapOf<Int, ChatUiState>()
+    private val conversationStates = object : LinkedHashMap<Int, ChatUiState>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, ChatUiState>): Boolean =
+            size > MAX_CONVERSATION_CACHE_SIZE
+    }
+    private var connectivityManager: ConnectivityManager? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var pendingWsMessage: PendingWsMessage? = null
     private val pendingWsQueue = ArrayDeque<PendingWsMessage>()
     private var wsBaseMessages: List<ChatMessage> = emptyList()
@@ -117,21 +129,6 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         cleanupStaleSendingMessages()
         registerNetworkCallback()
     }
-
-    private data class PendingWsMessage(
-        val clientMessageId: String,
-        val content: String,
-        val messageType: String,
-        val mediaUrl: String?,
-        val baseMessages: List<ChatMessage>,
-        val personaMode: Boolean,
-        val roleplayMode: Boolean,
-        val personaId: Int,
-        val provider: String?,
-        val apiKey: String?,
-        val apiEndpoint: String?,
-        val model: String?
-    )
 
     private fun updateUi(transform: (ChatUiState) -> ChatUiState) {
         val next = transform(_uiState.value)
@@ -162,7 +159,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private val wsListener = object : ChatWebSocketListener {
         override fun onStateChanged(state: WsState) {
             updateUi { it.copy(wsState = state) }
-            if (state == WsState.CONNECTED) startHeartbeat() else stopHeartbeat()
+            telemetry.event("websocket_state", mapOf("state" to state.name))
         }
 
         override fun onEvent(event: ChatWsEvent) {
@@ -196,7 +193,6 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         override fun onClosed(manual: Boolean) {
-            stopHeartbeat()
             if (!manual) {
                 val pending = pendingWsMessage ?: return
                 val tracked = requestTracker.snapshot(pending.clientMessageId) ?: return
@@ -412,6 +408,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         Log.d(logTag, "chat terminal sent clientMessageId=${pending.clientMessageId} messageId=$messageId")
+        telemetry.event("message_completed", mapOf("message_type" to messageType))
         clearCompletedRequest(pending.clientMessageId)
     }
 
@@ -437,6 +434,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(messages = pending.baseMessages, isStreaming = false, error = message)
         }
         Log.d(logTag, "chat terminal failed clientMessageId=${pending.clientMessageId} code=$code")
+        telemetry.event("message_failed", mapOf("code" to code))
         clearCompletedRequest(pending.clientMessageId)
     }
 
@@ -463,39 +461,32 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun registerNetworkCallback() {
         val cm = getApplication<Application>()
-            .getSystemService(Application.CONNECTIVITY_SERVICE) as ConnectivityManager
+            .getSystemService(Application.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return
         val request = NetworkRequest.Builder()
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .build()
-        cm.registerNetworkCallback(request, object : ConnectivityManager.NetworkCallback() {
+        connectivityManager = cm
+        val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 isNetworkAvailable = true
-                // 网络恢复 → 重试未完成的流
-                if (_uiState.value.isStreaming && pendingWsMessage != null) {
-                    connectWebSocket()
-                } else if (_uiState.value.isStreaming && _uiState.value.currentSessionId != null) {
-                    retryPendingStream()
+                val isWifi = cm.getNetworkCapabilities(network)
+                    ?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+                viewModelScope.launch {
+                    if (!isWifi) delay(MOBILE_NETWORK_RECONNECT_DELAY_MS)
+                    if (_uiState.value.isStreaming && pendingWsMessage != null) {
+                        connectWebSocket()
+                    } else if (_uiState.value.isStreaming && _uiState.value.currentSessionId != null) {
+                        retryPendingStream()
+                    }
                 }
             }
             override fun onLost(network: Network) {
                 isNetworkAvailable = false
             }
-        })
-    }
-
-    private fun startHeartbeat() {
-        if (heartbeatJob?.isActive == true) return
-        heartbeatJob = viewModelScope.launch {
-            while (true) {
-                delay(30_000)
-                wsClient.sendPing()
-            }
         }
-    }
-
-    private fun stopHeartbeat() {
-        heartbeatJob?.cancel()
-        heartbeatJob = null
+        networkCallback = callback
+        cm.registerNetworkCallback(request, callback)
     }
 
     private fun connectWebSocket() {
@@ -859,75 +850,20 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     fun loadSessions() {
         val targetPersonaId = _uiState.value.personaId
         viewModelScope.launch {
-            val cached = chatDao.getSessionsSnapshot()
-            if (cached.isNotEmpty()) {
-                updateUiForPersona(targetPersonaId) { it.copy(sessions = cached.map { item -> item.toBrief() }) }
-            }
-            chatRepository.getSessions().fold(
-                onSuccess = { sessions ->
-                    chatDao.upsertSessions(sessions.map { it.toLocalEntity() })
-                    updateUiForPersona(targetPersonaId) { it.copy(sessions = sessions) }
-                    // 自动加载当前角色最近一次会话的聊天记录
-                    val personaSessions = sessions
-                        .filter { it.personaId == targetPersonaId }
-                        .sortedByDescending { it.createdAt }
-                    personaSessions.firstOrNull()?.let { latest ->
-                        loadSessionHistory(latest.id, targetPersonaId)
-                    }
-                },
-                onFailure = { e ->
-                    if (cached.isEmpty()) {
-                        updateUiForPersona(targetPersonaId) { it.copy(error = e.message) }
-                    }
-                }
+            chatSessionCoordinator.loadSessions(
+                targetPersonaId = targetPersonaId,
+                update = { transform -> updateUiForPersona(targetPersonaId, transform) },
+                loadLatestHistory = ::loadSessionHistory,
             )
         }
     }
 
     private fun loadSessionHistory(sessionId: Int, targetPersonaId: Int = _uiState.value.personaId) {
         viewModelScope.launch {
-            updateUiForPersona(targetPersonaId) { it.copy(isLoading = true) }
-            val cachedMessages = chatDao.getMessagesSnapshot(sessionId)
-            if (cachedMessages.isNotEmpty()) {
-                updateUiForPersona(targetPersonaId) {
-                    it.copy(
-                        currentSessionId = sessionId,
-                        messages = cachedMessages.map { item -> item.toUiMessage() },
-                        isLoading = false
-                    )
-                }
-            }
-            chatRepository.getSessionDetail(sessionId).fold(
-                onSuccess = { detail ->
-                    if (detail.personaId != targetPersonaId) return@fold
-                    chatDao.deleteMessagesForSession(sessionId)
-                    chatDao.upsertMessages(detail.messages.map { it.toLocalEntity(sessionId) })
-                    val messages = detail.messages.map {
-                        ChatMessage(
-                            id = it.id,
-                            role = it.role,
-                            content = displayContentForMessage(it.messageType, it.content),
-                            createdAt = it.createdAt,
-                            messageType = it.messageType,
-                            mediaUrl = it.mediaUrl
-                        )
-                    }
-                    updateUiForPersona(targetPersonaId) {
-                        it.copy(
-                            currentSessionId = sessionId,
-                            messages = messages,
-                            isLoading = false
-                        )
-                    }
-                },
-                onFailure = { e ->
-                    updateUiForPersona(targetPersonaId) { state ->
-                        state.copy(
-                            isLoading = false,
-                            error = if (cachedMessages.isEmpty()) e.message else null
-                        )
-                    }
-                }
+            chatSessionCoordinator.loadHistory(
+                sessionId = sessionId,
+                targetPersonaId = targetPersonaId,
+                update = { transform -> updateUiForPersona(targetPersonaId, transform) },
             )
         }
     }
@@ -942,58 +878,25 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     fun sendMessage() {
         val state = _uiState.value
-        val text = state.inputText.trim()
-        if (text.isBlank()) return
+        if (state.inputText.trim().isBlank()) return
         if (state.isStreaming) return
-
         streamingJob?.cancel()
         streamingJob = null
-
-        val apiConfig = chatPreferences.apiConfig()
-        val targetPersonaId = state.personaId
         viewModelScope.launch {
-            val prepared = sendMessageUseCase.prepare(
-                SendMessageUseCase.Params(
-                    personaId = targetPersonaId,
-                    sessionId = state.currentSessionId,
-                    content = text,
-                    personaMode = state.personaMode,
-                    roleplayMode = state.roleplayMode,
-                    provider = apiConfig.provider,
-                    apiKey = apiConfig.provider?.let { apiConfig.apiKey },
-                    apiEndpoint = apiConfig.apiEndpoint,
-                    model = apiConfig.model
-                )
-            )
-
-            val userMessage = ChatMessage(role = "user", content = text)
-            val baseMessages = state.messages + userMessage
-
-            val pending = PendingWsMessage(
-                clientMessageId = prepared.clientMessageId,
-                content = text,
-                messageType = "text",
-                mediaUrl = null,
-                baseMessages = baseMessages,
-                personaMode = state.personaMode,
-                roleplayMode = state.roleplayMode,
-                personaId = targetPersonaId,
-                provider = apiConfig.provider,
-                apiKey = apiConfig.provider?.let { apiConfig.apiKey },
-                apiEndpoint = apiConfig.apiEndpoint,
-                model = apiConfig.model
-            )
+            val prepared = chatMessageCoordinator.prepareText(state) ?: return@launch
+            val pending = prepared.pending
+            val targetPersonaId = pending.personaId
             Log.d(logTag, "chat send prepared personaId=$targetPersonaId sessionId=${state.currentSessionId ?: 0} hasToken=${!SessionManager.getAccessTokenSync().isNullOrBlank()}")
 
             updateUiForPersona(targetPersonaId) {
                 it.copy(
-                    messages = baseMessages,
+                    messages = prepared.baseMessages,
                     inputText = "",
                     isStreaming = true,
                     error = null
                 )
             }
-            queueWsMessage(pending)
+            queueWsMessage(prepared.pending)
         }
     }
 
@@ -1004,41 +907,13 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             updateUi { it.copy(error = "请等当前回复完成后再发送图片") }
             return
         }
-        val imageUpload = supportedImageUpload(
-            runCatching { getApplication<Application>().contentResolver.getType(uri) }.getOrNull()
-        )
-        if (imageUpload == null) {
-            updateUi { it.copy(error = "仅支持 JPEG、PNG 或 WebP 图片") }
-            return
-        }
         val targetPersonaId = state.personaId
         val caption = state.inputText.trim()
         viewModelScope.launch {
             updateUiForPersona(targetPersonaId) { it.copy(isLoading = true, error = null) }
-            val imageFile = copyUriToCache(
-                uri,
-                "chat_image_${System.currentTimeMillis()}${imageUpload.extension}"
-            )
-            if (imageFile == null) {
-                updateUiForPersona(targetPersonaId) { it.copy(isLoading = false, error = "图片读取失败") }
-                return@launch
-            }
-            val part = MultipartBody.Part.createFormData(
-                "file",
-                imageFile.name,
-                imageFile.asRequestBody(imageUpload.mimeType.toMediaTypeOrNull())
-            )
-            chatRepository.uploadChatImage(part).fold(
-                onSuccess = { uploaded ->
-                    imageFile.delete()
-                    sendUploadedImage(targetPersonaId, caption, uploaded.url)
-                },
-                onFailure = { e ->
-                    imageFile.delete()
-                    updateUiForPersona(targetPersonaId) {
-                        it.copy(isLoading = false, error = e.message ?: "图片上传失败")
-                    }
-                }
+            chatMediaCoordinator.uploadImage(uri).fold(
+                onSuccess = { url -> sendUploadedImage(targetPersonaId, caption, url) },
+                onFailure = { e -> updateUiForPersona(targetPersonaId) { it.copy(isLoading = false, error = e.message ?: "图片上传失败") } }
             )
         }
     }
@@ -1051,31 +926,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             File(filePath).delete()
             return
         }
-        val voiceFile = File(filePath)
-        if (!voiceFile.exists() || voiceFile.length() <= 0L) {
-            updateUi { it.copy(error = "语音录制失败，请重试") }
-            voiceFile.delete()
-            return
-        }
         val targetPersonaId = state.personaId
         viewModelScope.launch {
             updateUiForPersona(targetPersonaId) { it.copy(isLoading = true, error = null) }
-            val part = MultipartBody.Part.createFormData(
-                "file",
-                voiceFile.name,
-                voiceFile.asRequestBody("audio/mp4".toMediaTypeOrNull())
-            )
-            chatRepository.uploadChatAudio(part).fold(
-                onSuccess = { uploaded ->
-                    voiceFile.delete()
-                    sendUploadedVoice(targetPersonaId, uploaded.url)
-                },
-                onFailure = { e ->
-                    voiceFile.delete()
-                    updateUiForPersona(targetPersonaId) {
-                        it.copy(isLoading = false, error = e.message ?: "语音上传失败")
-                    }
-                }
+            chatMediaCoordinator.uploadVoice(filePath).fold(
+                onSuccess = { url -> sendUploadedVoice(targetPersonaId, url) },
+                onFailure = { e -> updateUiForPersona(targetPersonaId) { it.copy(isLoading = false, error = e.message ?: "语音上传失败") } }
             )
         }
     }
@@ -1087,41 +943,13 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             updateUi { it.copy(error = "请等当前回复完成后再发送视频") }
             return
         }
-        val videoUpload = supportedVideoUpload(
-            runCatching { getApplication<Application>().contentResolver.getType(uri) }.getOrNull()
-        )
-        if (videoUpload == null) {
-            updateUi { it.copy(error = "仅支持 MP4、MOV、WebM 或 MKV 视频") }
-            return
-        }
         val targetPersonaId = state.personaId
         val caption = state.inputText.trim()
         viewModelScope.launch {
             updateUiForPersona(targetPersonaId) { it.copy(isLoading = true, error = null) }
-            val videoFile = copyUriToCache(
-                uri,
-                "chat_video_${System.currentTimeMillis()}${videoUpload.extension}"
-            )
-            if (videoFile == null) {
-                updateUiForPersona(targetPersonaId) { it.copy(isLoading = false, error = "视频读取失败") }
-                return@launch
-            }
-            val part = MultipartBody.Part.createFormData(
-                "file",
-                videoFile.name,
-                videoFile.asRequestBody(videoUpload.mimeType.toMediaTypeOrNull())
-            )
-            chatRepository.uploadChatVideo(part).fold(
-                onSuccess = { uploaded ->
-                    videoFile.delete()
-                    sendUploadedVideo(targetPersonaId, caption, uploaded.url)
-                },
-                onFailure = { e ->
-                    videoFile.delete()
-                    updateUiForPersona(targetPersonaId) {
-                        it.copy(isLoading = false, error = e.message ?: "视频上传失败")
-                    }
-                }
+            chatMediaCoordinator.uploadVideo(uri).fold(
+                onSuccess = { url -> sendUploadedVideo(targetPersonaId, caption, url) },
+                onFailure = { e -> updateUiForPersona(targetPersonaId) { it.copy(isLoading = false, error = e.message ?: "视频上传失败") } }
             )
         }
     }
@@ -1133,58 +961,18 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             updateUi { it.copy(error = "请等当前回复完成后再发送转账") }
             return
         }
-        val payload = JSONObject()
-            .put("transfer_id", UUID.randomUUID().toString())
-            .put("amount", amount)
-            .put("note", note)
-            .put("status", "pending")
-            .toString()
-        val targetPersonaId = state.personaId
-        val apiConfig = chatPreferences.apiConfig()
         viewModelScope.launch {
-            val prepared = sendMessageUseCase.prepare(
-                SendMessageUseCase.Params(
-                    personaId = targetPersonaId,
-                    sessionId = state.currentSessionId,
-                    content = payload,
-                    messageType = "transfer",
-                    mediaUrl = null,
-                    personaMode = state.personaMode,
-                    roleplayMode = state.roleplayMode,
-                    provider = apiConfig.provider,
-                    apiKey = apiConfig.provider?.let { apiConfig.apiKey },
-                    apiEndpoint = apiConfig.apiEndpoint,
-                    model = apiConfig.model
-                )
-            )
-            val userMessage = ChatMessage(
-                role = "user",
-                content = payload,
-                messageType = "transfer"
-            )
-            val baseMessages = state.messages + userMessage
-            val pending = PendingWsMessage(
-                clientMessageId = prepared.clientMessageId,
-                content = payload,
-                messageType = "transfer",
-                mediaUrl = null,
-                baseMessages = baseMessages,
-                personaMode = state.personaMode,
-                roleplayMode = state.roleplayMode,
-                personaId = targetPersonaId,
-                provider = apiConfig.provider,
-                apiKey = apiConfig.provider?.let { apiConfig.apiKey },
-                apiEndpoint = apiConfig.apiEndpoint,
-                model = apiConfig.model
-            )
+            val prepared = chatMessageCoordinator.prepareTransfer(state, amount, note)
+            val pending = prepared.pending
+            val targetPersonaId = pending.personaId
             updateUiForPersona(targetPersonaId) {
                 it.copy(
-                    messages = baseMessages,
+                    messages = prepared.baseMessages,
                     isStreaming = true,
                     error = null
                 )
             }
-            queueWsMessage(pending)
+            queueWsMessage(prepared.pending)
         }
     }
 
@@ -1194,7 +982,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         viewModelScope.launch {
-            chatRepository.acceptTransfer(messageId).fold(
+            chatMessageCoordinator.acceptTransfer(messageId).fold(
                 onSuccess = { response ->
                     chatDao.updateMessageContentByServerId(
                         serverId = response.messageId,
@@ -1219,25 +1007,13 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     fun requestInputAssist(action: String) {
         val state = _uiState.value
-        val source = state.inputText.trim()
-        if (source.isBlank()) {
+        if (state.inputText.trim().isBlank()) {
             updateUi { it.copy(error = "请先输入需要 AI 增强的内容") }
             return
         }
-        val apiConfig = chatPreferences.apiConfig()
         viewModelScope.launch {
             updateUi { it.copy(error = null) }
-            chatRepository.inputAssist(
-                InputAssistRequest(
-                    text = source,
-                    action = action,
-                    personaId = state.personaId.takeIf { it > 0 },
-                    provider = apiConfig.provider,
-                    apiKey = apiConfig.provider?.let { apiConfig.apiKey },
-                    apiEndpoint = apiConfig.apiEndpoint,
-                    model = apiConfig.model
-                )
-            ).fold(
+            chatMessageCoordinator.requestInputAssist(state, action).fold(
                 onSuccess = { response ->
                     val assisted = response.text.trim()
                     if (assisted.isNotBlank()) {
@@ -1254,164 +1030,53 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private fun sendUploadedImage(targetPersonaId: Int, text: String, mediaUrl: String) {
         val state = conversationStates[targetPersonaId] ?: _uiState.value.takeIf { it.personaId == targetPersonaId } ?: return
         val outboundText = text.ifBlank { IMAGE_MESSAGE_PLACEHOLDER }
-        val userMessage = ChatMessage(
-            role = "user",
-            content = text,
-            messageType = "image",
-            mediaUrl = mediaUrl
-        )
-        val baseMessages = state.messages + userMessage
-        val apiConfig = chatPreferences.apiConfig()
-
         viewModelScope.launch {
-            val prepared = sendMessageUseCase.prepare(
-                SendMessageUseCase.Params(
-                    personaId = state.personaId,
-                    sessionId = state.currentSessionId,
-                    content = outboundText,
-                    messageType = "image",
-                    mediaUrl = mediaUrl,
-                    personaMode = state.personaMode,
-                    roleplayMode = state.roleplayMode,
-                    provider = apiConfig.provider,
-                    apiKey = apiConfig.provider?.let { apiConfig.apiKey },
-                    apiEndpoint = apiConfig.apiEndpoint,
-                    model = apiConfig.model
-                )
-            )
-            val pending = PendingWsMessage(
-                clientMessageId = prepared.clientMessageId,
-                content = outboundText,
-                messageType = "image",
-                mediaUrl = mediaUrl,
-                baseMessages = baseMessages,
-                personaMode = state.personaMode,
-                roleplayMode = state.roleplayMode,
-                personaId = state.personaId,
-                provider = apiConfig.provider,
-                apiKey = apiConfig.provider?.let { apiConfig.apiKey },
-                apiEndpoint = apiConfig.apiEndpoint,
-                model = apiConfig.model
-            )
+            val prepared = chatMessageCoordinator.prepareMedia(state, outboundText, "image", mediaUrl, text)
             updateUiForPersona(state.personaId) {
                 it.copy(
-                    messages = baseMessages,
+                    messages = prepared.baseMessages,
                     inputText = "",
                     isLoading = false,
                     isStreaming = true,
                     error = null
                 )
             }
-            queueWsMessage(pending)
+            queueWsMessage(prepared.pending)
         }
     }
 
     private fun sendUploadedVoice(targetPersonaId: Int, mediaUrl: String) {
         val state = conversationStates[targetPersonaId] ?: _uiState.value.takeIf { it.personaId == targetPersonaId } ?: return
-        val userMessage = ChatMessage(
-            role = "user",
-            content = "",
-            messageType = "voice",
-            mediaUrl = mediaUrl
-        )
-        val baseMessages = state.messages + userMessage
-        val apiConfig = chatPreferences.apiConfig()
-
         viewModelScope.launch {
-            val prepared = sendMessageUseCase.prepare(
-                SendMessageUseCase.Params(
-                    personaId = state.personaId,
-                    sessionId = state.currentSessionId,
-                    content = VOICE_MESSAGE_PLACEHOLDER,
-                    messageType = "voice",
-                    mediaUrl = mediaUrl,
-                    personaMode = state.personaMode,
-                    roleplayMode = state.roleplayMode,
-                    provider = apiConfig.provider,
-                    apiKey = apiConfig.provider?.let { apiConfig.apiKey },
-                    apiEndpoint = apiConfig.apiEndpoint,
-                    model = apiConfig.model
-                )
-            )
-            val pending = PendingWsMessage(
-                clientMessageId = prepared.clientMessageId,
-                content = VOICE_MESSAGE_PLACEHOLDER,
-                messageType = "voice",
-                mediaUrl = mediaUrl,
-                baseMessages = baseMessages,
-                personaMode = state.personaMode,
-                roleplayMode = state.roleplayMode,
-                personaId = state.personaId,
-                provider = apiConfig.provider,
-                apiKey = apiConfig.provider?.let { apiConfig.apiKey },
-                apiEndpoint = apiConfig.apiEndpoint,
-                model = apiConfig.model
-            )
+            val prepared = chatMessageCoordinator.prepareMedia(state, VOICE_MESSAGE_PLACEHOLDER, "voice", mediaUrl, "")
             updateUiForPersona(state.personaId) {
                 it.copy(
-                    messages = baseMessages,
+                    messages = prepared.baseMessages,
                     inputText = "",
                     isLoading = false,
                     isStreaming = true,
                     error = null
                 )
             }
-            queueWsMessage(pending)
+            queueWsMessage(prepared.pending)
         }
     }
 
     private fun sendUploadedVideo(targetPersonaId: Int, text: String, mediaUrl: String) {
         val state = conversationStates[targetPersonaId] ?: _uiState.value.takeIf { it.personaId == targetPersonaId } ?: return
         val outboundText = text.ifBlank { VIDEO_MESSAGE_PLACEHOLDER }
-        val userMessage = ChatMessage(
-            role = "user",
-            content = text,
-            messageType = "video",
-            mediaUrl = mediaUrl
-        )
-        val baseMessages = state.messages + userMessage
-        val apiConfig = chatPreferences.apiConfig()
-
         viewModelScope.launch {
-            val prepared = sendMessageUseCase.prepare(
-                SendMessageUseCase.Params(
-                    personaId = state.personaId,
-                    sessionId = state.currentSessionId,
-                    content = outboundText,
-                    messageType = "video",
-                    mediaUrl = mediaUrl,
-                    personaMode = state.personaMode,
-                    roleplayMode = state.roleplayMode,
-                    provider = apiConfig.provider,
-                    apiKey = apiConfig.provider?.let { apiConfig.apiKey },
-                    apiEndpoint = apiConfig.apiEndpoint,
-                    model = apiConfig.model
-                )
-            )
-            val pending = PendingWsMessage(
-                clientMessageId = prepared.clientMessageId,
-                content = outboundText,
-                messageType = "video",
-                mediaUrl = mediaUrl,
-                baseMessages = baseMessages,
-                personaMode = state.personaMode,
-                roleplayMode = state.roleplayMode,
-                personaId = state.personaId,
-                provider = apiConfig.provider,
-                apiKey = apiConfig.provider?.let { apiConfig.apiKey },
-                apiEndpoint = apiConfig.apiEndpoint,
-                model = apiConfig.model
-            )
+            val prepared = chatMessageCoordinator.prepareMedia(state, outboundText, "video", mediaUrl, text)
             updateUiForPersona(state.personaId) {
                 it.copy(
-                    messages = baseMessages,
+                    messages = prepared.baseMessages,
                     inputText = "",
                     isLoading = false,
                     isStreaming = true,
                     error = null
                 )
             }
-            queueWsMessage(pending)
+            queueWsMessage(prepared.pending)
         }
     }
 
@@ -1460,19 +1125,6 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         cancelResultTimeout(clientMessageId)
     }
 
-    private fun copyUriToCache(uri: Uri, fileName: String): File? {
-        return try {
-            val context = getApplication<Application>()
-            val file = File(context.cacheDir, fileName)
-            context.contentResolver.openInputStream(uri)?.use { input ->
-                file.outputStream().use { output -> input.copyTo(output) }
-            } ?: return null
-            file
-        } catch (_: Exception) {
-            null
-        }
-    }
-
     fun onPersonaModeChange(enabled: Boolean) {
         updateUi { it.copy(personaMode = enabled) }
     }
@@ -1491,52 +1143,6 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun loadFavoriteKeys(): Set<String> {
         return chatPreferences.favoriteKeys()
-    }
-
-    private fun LocalMessageEntity.toUiMessage(): ChatMessage {
-        return ChatMessage(
-            id = serverId,
-            role = if (role == "ai") "assistant" else role,
-            content = displayContentForMessage(messageType, content),
-            createdAt = createdAt,
-            messageType = messageType,
-            mediaUrl = mediaUrl
-        )
-    }
-
-    private fun com.aichat.app.data.model.MessageItem.toLocalEntity(sessionId: Int): LocalMessageEntity {
-        return LocalMessageEntity(
-            serverId = id,
-            sessionId = sessionId,
-            role = role,
-            content = content,
-            messageType = messageType,
-            mediaUrl = mediaUrl,
-            status = MessageStatus.SENT.name.lowercase(),
-            createdAt = createdAt
-        )
-    }
-
-    private fun SessionBrief.toLocalEntity(): LocalSessionEntity {
-        return LocalSessionEntity(
-            id = id,
-            personaId = personaId,
-            personaName = personaName,
-            title = title,
-            createdAt = createdAt,
-            messageCount = messageCount ?: 0
-        )
-    }
-
-    private fun LocalSessionEntity.toBrief(): SessionBrief {
-        return SessionBrief(
-            id = id,
-            personaId = personaId,
-            personaName = personaName,
-            title = title,
-            createdAt = createdAt,
-            messageCount = messageCount
-        )
     }
 
     // ═══════ Active Messages ═══════
@@ -1613,12 +1219,16 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             .data(url)
             .allowHardware(false)
             .build()
-        val result = ImageLoader(getApplication()).execute(request)
+        val result = imageLoader.execute(request)
         return (result as? SuccessResult)?.drawable?.toBitmap()
     }
 
     override fun onCleared() {
-        stopHeartbeat()
+        networkCallback?.let { callback ->
+            runCatching { connectivityManager?.unregisterNetworkCallback(callback) }
+        }
+        networkCallback = null
+        connectivityManager = null
         closingWsPersonaId = _uiState.value.personaId.takeIf { it > 0 }
         wsClient.removeListener(wsListener)
         super.onCleared()
@@ -1632,6 +1242,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         private const val HTTP_FALLBACK_POLL_DELAY_MS = 2_500L
         private const val RECONCILIATION_RETRY_DELAY_MS = 15_000L
         private const val ACK_TIMEOUT_MS = 15_000L
+        private const val MAX_CONVERSATION_CACHE_SIZE = 12
+        private const val MOBILE_NETWORK_RECONNECT_DELAY_MS = 1_500L
         private const val STALE_SENDING_TIMEOUT_MS = 120_000L
 
         fun favoriteKey(message: ChatMessage): String {
@@ -1684,7 +1296,7 @@ private fun Any?.toIntOrNullFromJson(): Int? {
     }
 }
 
-private fun displayContentForMessage(messageType: String, content: String): String {
+internal fun displayContentForMessage(messageType: String, content: String): String {
     if (messageType == "voice") return ""
     if (messageType == "video") {
         return if (content == "__VIDEO_ATTACHMENT__" || content == "发送了一个视频" || content == "用户发送了一个视频") "" else content

@@ -1,5 +1,6 @@
 package com.aichat.app.data.model
 
+import androidx.compose.runtime.Immutable
 import com.google.gson.annotations.SerializedName
 
 data class ChatRequest(
@@ -74,6 +75,7 @@ data class ChatMessage(
     @SerializedName("media_url") val mediaUrl: String? = null
 )
 
+@Immutable
 data class SessionBrief(
     @SerializedName("id") val id: Int,
     @SerializedName("persona_id") val personaId: Int,

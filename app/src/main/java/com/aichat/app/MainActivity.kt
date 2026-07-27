@@ -13,7 +13,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.lifecycleScope
-import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.navigation.compose.rememberNavController
 import com.aichat.app.chat.ChatWebSocketClient
 import com.aichat.app.chat.ChatWebSocketListener
@@ -21,9 +21,8 @@ import com.aichat.app.chat.ChatWsEvent
 import com.aichat.app.core.network.BackendUrlResolver
 import com.aichat.app.data.api.RetrofitClient
 import com.aichat.app.data.chat.local.ChatPreferenceStore
-import com.aichat.app.data.chat.repository.ChatRepository
+import com.aichat.app.data.chat.repository.IChatRepository
 import com.aichat.app.data.repository.PersonaRepository
-import com.aichat.app.data.session.SessionManager
 import com.aichat.app.navigation.AppNavGraph
 import com.aichat.app.navigation.Screen
 import com.aichat.app.notification.NotificationHelper
@@ -34,11 +33,18 @@ import coil.ImageLoader
 import coil.request.ImageRequest
 import coil.request.SuccessResult
 import java.util.concurrent.ConcurrentHashMap
+import dagger.hilt.android.AndroidEntryPoint
+import javax.inject.Inject
+import com.aichat.app.monitoring.AppTelemetry
 
+@AndroidEntryPoint
 class MainActivity : ComponentActivity() {
     private var pendingNotificationTarget by mutableStateOf<NotificationTarget?>(null)
-    private val personaRepository by lazy { PersonaRepository() }
-    private val chatRepository by lazy { ChatRepository() }
+    @Inject lateinit var personaRepository: PersonaRepository
+    @Inject lateinit var chatRepository: IChatRepository
+    @Inject lateinit var appWsClient: ChatWebSocketClient
+    @Inject lateinit var imageLoader: ImageLoader
+    @Inject lateinit var telemetry: AppTelemetry
     private val notificationPersonas = ConcurrentHashMap<Int, NotificationPersona>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -64,15 +70,10 @@ class MainActivity : ComponentActivity() {
 
             AIChatAppTheme(darkTheme = darkTheme) {
                 Surface(modifier = Modifier.fillMaxSize()) {
-                    val authViewModel: AuthViewModel = viewModel()
+                    val authViewModel: AuthViewModel = hiltViewModel()
                     val uiState by authViewModel.uiState.collectAsState()
                     val navController = rememberNavController()
                     val chatPreferences = remember { ChatPreferenceStore(this@MainActivity) }
-                    val appWsClient = remember {
-                        ChatWebSocketClient.getInstance(lifecycleScope) {
-                            SessionManager.getAccessTokenSync()
-                        }
-                    }
                     val appWsListener = remember {
                         object : ChatWebSocketListener {
                             override fun onEvent(event: ChatWsEvent) {
@@ -97,6 +98,7 @@ class MainActivity : ComponentActivity() {
                     )
 
                     LaunchedEffect(uiState.isLoggedIn) {
+                        telemetry.event("auth_state_changed", mapOf("logged_in" to uiState.isLoggedIn))
                         if (uiState.isLoggedIn) {
                             appWsClient.connect(0, appWsListener)
                         } else {
@@ -182,7 +184,7 @@ class MainActivity : ComponentActivity() {
             .data(url)
             .allowHardware(false)
             .build()
-        val result = ImageLoader(applicationContext).execute(request)
+        val result = imageLoader.execute(request)
         return (result as? SuccessResult)?.drawable?.toBitmap()
     }
 

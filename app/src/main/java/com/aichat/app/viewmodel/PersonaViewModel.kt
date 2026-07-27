@@ -5,6 +5,7 @@ import android.net.Uri
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import dagger.hilt.android.lifecycle.HiltViewModel
 import com.aichat.app.data.model.Persona
 import com.aichat.app.data.model.PresetPersona
 import com.aichat.app.data.repository.PersonaRepository
@@ -17,6 +18,7 @@ import okhttp3.MultipartBody
 import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.File
+import javax.inject.Inject
 
 data class PersonaUiState(
     val personas: List<Persona> = emptyList(),
@@ -28,10 +30,12 @@ data class PersonaUiState(
     val navigateToChat: Persona? = null
 )
 
-class PersonaViewModel(application: Application) : AndroidViewModel(application) {
+@HiltViewModel
+class PersonaViewModel @Inject constructor(
+    application: Application,
+    private val personaRepository: PersonaRepository,
+) : AndroidViewModel(application) {
     private val logTag = "SessionChain"
-
-    private val personaRepository = PersonaRepository()
 
     private val _uiState = MutableStateFlow(PersonaUiState())
     val uiState: StateFlow<PersonaUiState> = _uiState.asStateFlow()

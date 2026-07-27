@@ -1,6 +1,6 @@
 package com.aichat.app.domain.chat.usecase
 
-import com.aichat.app.data.chat.repository.ChatRepository
+import com.aichat.app.data.chat.repository.IChatRepository
 import com.aichat.app.data.local.ChatDao
 import com.aichat.app.data.local.LocalMessageEntity
 import com.aichat.app.domain.chat.model.MessageStatus
@@ -9,7 +9,7 @@ import java.util.UUID
 
 /** Orchestrates sending a message end-to-end: persist locally, send via WS, handle ack. */
 class SendMessageUseCase(
-    private val chatRepository: ChatRepository,
+    private val chatRepository: IChatRepository,
     private val chatDao: ChatDao
 ) {
     data class Params(

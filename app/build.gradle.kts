@@ -4,6 +4,7 @@ plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.kapt")
+    id("com.google.dagger.hilt.android")
 }
 
 val configuredBackendUrl = (
@@ -12,6 +13,9 @@ val configuredBackendUrl = (
         ?: "http://10.0.2.2:8000/"
     ).let { if (it.endsWith('/')) it else "$it/" }
 val configuredBackendUri = URI(configuredBackendUrl)
+val configuredSentryDsn = providers.gradleProperty("SENTRY_DSN").orNull
+    ?: System.getenv("SENTRY_DSN")
+    ?: ""
 require(configuredBackendUri.scheme in setOf("http", "https") && !configuredBackendUri.host.isNullOrBlank()) {
     "BACKEND_BASE_URL must be an absolute HTTP(S) URL"
 }
@@ -39,6 +43,7 @@ android {
         // Override with -PBACKEND_BASE_URL=... or the BACKEND_BASE_URL environment variable.
         buildConfigField("String", "BASE_URL", "\"$configuredBackendUrl\"")
         buildConfigField("String", "WS_URL", "\"$configuredBackendUrl\"")
+        buildConfigField("String", "SENTRY_DSN", "\"$configuredSentryDsn\"")
     }
 
     buildTypes {
@@ -128,6 +133,15 @@ dependencies {
     implementation("androidx.room:room-ktx:2.6.1")
     kapt("androidx.room:room-compiler:2.6.1")
 
+    // Dependency injection
+    implementation("com.google.dagger:hilt-android:2.51.1")
+    kapt("com.google.dagger:hilt-android-compiler:2.51.1")
+    implementation("androidx.hilt:hilt-navigation-compose:1.2.0")
+
+    // Production diagnostics
+    implementation("com.jakewharton.timber:timber:5.0.1")
+    implementation("io.sentry:sentry-android:7.14.0")
+
     // Debug
     debugImplementation("androidx.compose.ui:ui-tooling")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
@@ -136,6 +150,9 @@ dependencies {
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.7.3")
     testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
     testImplementation("org.json:json:20240303")
+    testImplementation("io.mockk:mockk:1.13.11")
+    testImplementation("com.google.dagger:hilt-android-testing:2.51.1")
+    kaptTest("com.google.dagger:hilt-android-compiler:2.51.1")
 
     androidTestImplementation(platform(composeBom))
     androidTestImplementation("androidx.test.ext:junit:1.1.5")
@@ -143,4 +160,10 @@ dependencies {
     androidTestImplementation("androidx.test:runner:1.5.2")
     androidTestImplementation("androidx.room:room-testing:2.6.1")
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
+    androidTestImplementation("com.google.dagger:hilt-android-testing:2.51.1")
+    kaptAndroidTest("com.google.dagger:hilt-android-compiler:2.51.1")
+}
+
+kapt {
+    correctErrorTypes = true
 }

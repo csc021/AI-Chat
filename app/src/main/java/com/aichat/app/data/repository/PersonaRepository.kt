@@ -7,16 +7,16 @@ import okhttp3.MultipartBody
 import okhttp3.RequestBody
 import retrofit2.Response
 
-class PersonaRepository : BaseRepository() {
-    suspend fun getPersonas(): Result<List<Persona>> {
+class PersonaRepository : BaseRepository(), IPersonaRepository {
+    override suspend fun getPersonas(): Result<List<Persona>> {
         return apiCall { api.getPersonas() }
     }
 
-    suspend fun getPersona(personaId: Int): Result<Persona> {
+    override suspend fun getPersona(personaId: Int): Result<Persona> {
         return apiCall { api.getPersona(personaId) }
     }
 
-    suspend fun deletePersona(personaId: Int): Result<Unit> {
+    override suspend fun deletePersona(personaId: Int): Result<Unit> {
         return apiCall {
             val response = api.deletePersona(personaId)
             if (response.isSuccessful) Response.success(Unit)
@@ -24,12 +24,12 @@ class PersonaRepository : BaseRepository() {
         }
     }
 
-    suspend fun uploadPersona(
+    override suspend fun uploadPersona(
         name: RequestBody,
         filePart: MultipartBody.Part,
         avatar: RequestBody?,
-        consentAgreed: RequestBody? = null,
-        avatarFilePart: MultipartBody.Part? = null
+        consentAgreed: RequestBody?,
+        avatarFilePart: MultipartBody.Part?
     ): Result<UploadPersonaResponse> {
         return apiCall {
             api.uploadPersona(
@@ -42,16 +42,16 @@ class PersonaRepository : BaseRepository() {
         }
     }
 
-    suspend fun getPresetPersonas(): Result<List<PresetPersona>> {
+    override suspend fun getPresetPersonas(): Result<List<PresetPersona>> {
         return apiCall { api.getPresetPersonas() }
     }
 
-    suspend fun createFromPreset(
+    override suspend fun createFromPreset(
         presetId: String,
-        name: RequestBody? = null,
-        gender: RequestBody? = null,
-        personality: RequestBody? = null,
-        avatarFilePart: MultipartBody.Part? = null
+        name: RequestBody?,
+        gender: RequestBody?,
+        personality: RequestBody?,
+        avatarFilePart: MultipartBody.Part?
     ): Result<UploadPersonaResponse> {
         return apiCall {
             api.createFromPreset(
@@ -64,10 +64,10 @@ class PersonaRepository : BaseRepository() {
         }
     }
 
-    suspend fun updatePersona(
+    override suspend fun updatePersona(
         personaId: Int,
-        name: RequestBody? = null,
-        avatarFilePart: MultipartBody.Part? = null
+        name: RequestBody?,
+        avatarFilePart: MultipartBody.Part?
     ): Result<Persona> {
         return apiCall {
             api.updatePersona(

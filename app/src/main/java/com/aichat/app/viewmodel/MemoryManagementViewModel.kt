@@ -2,6 +2,7 @@ package com.aichat.app.viewmodel
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import dagger.hilt.android.lifecycle.HiltViewModel
 import com.aichat.app.data.model.MemoryEvent
 import com.aichat.app.data.model.MemoryEventRequest
 import com.aichat.app.data.model.MemoryEventUpdateRequest
@@ -13,6 +14,7 @@ import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
+import javax.inject.Inject
 
 data class MemoryManagementUiState(
     val personaId: Int = 0,
@@ -31,8 +33,10 @@ data class MemoryManagementUiState(
     val error: String? = null
 )
 
-class MemoryManagementViewModel : ViewModel() {
-    private val memoryRepository = MemoryRepository()
+@HiltViewModel
+class MemoryManagementViewModel @Inject constructor(
+    private val memoryRepository: MemoryRepository,
+) : ViewModel() {
     private val _uiState = MutableStateFlow(MemoryManagementUiState())
     val uiState: StateFlow<MemoryManagementUiState> = _uiState.asStateFlow()
 

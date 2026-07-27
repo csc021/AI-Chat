@@ -1,5 +1,6 @@
 package com.aichat.app.data.model
 
+import androidx.compose.runtime.Immutable
 import com.google.gson.annotations.SerializedName
 
 data class WsChatRequest(
@@ -32,6 +33,7 @@ data class WsChatEvent(
     @SerializedName("message") val message: String? = null
 )
 
+@Immutable
 data class ActiveMessageItem(
     @SerializedName("id") val id: Int,
     @SerializedName("persona_id") val personaId: Int,
@@ -40,6 +42,7 @@ data class ActiveMessageItem(
     @SerializedName("created_at") val createdAt: String
 )
 
+@Immutable
 data class PendingMessagesResponse(
     @SerializedName("count") val count: Int
 )

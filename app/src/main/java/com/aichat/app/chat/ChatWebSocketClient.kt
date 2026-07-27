@@ -1,6 +1,5 @@
 package com.aichat.app.chat
 
-import android.util.Log
 import com.aichat.app.BuildConfig
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -11,10 +10,15 @@ import org.json.JSONObject
 import java.net.URLEncoder
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.TimeUnit
+import kotlin.math.min
+import kotlin.random.Random
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import timber.log.Timber
 
 enum class WsState {
     CONNECTING, CONNECTED, RECONNECTING, DISCONNECTED
@@ -31,17 +35,11 @@ data class ChatTransportError(val code: String, val message: String)
 
 class ChatWebSocketClient(
     private val scope: CoroutineScope,
-    private val tokenProvider: () -> String?
+    private val tokenProvider: () -> String?,
+    private val tokenRefresher: () -> String? = { null },
+    private val baseUrlProvider: () -> String = { BuildConfig.BASE_URL },
+    private val okHttpClient: OkHttpClient = defaultWebSocketHttpClient(),
 ) {
-    private val logTag = "SessionChain"
-    private val okHttpClient = OkHttpClient.Builder()
-        .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(0, TimeUnit.MILLISECONDS)
-        .writeTimeout(30, TimeUnit.SECONDS)
-        .pingInterval(30, TimeUnit.SECONDS)
-        .retryOnConnectionFailure(true)
-        .build()
-
     private var webSocket: WebSocket? = null
     private val listeners = CopyOnWriteArraySet<ChatWebSocketListener>()
     private var sessionId: Int = 0
@@ -53,6 +51,7 @@ class ChatWebSocketClient(
     private var connectionOpenedAtMs: Long = 0L
     private var lastMessageAtMs: Long = 0L
     private var socketGeneration: Long = 0L
+    private val sentGenerationById = LinkedHashMap<String, Long>()
 
     fun currentState(): WsState = state
 
@@ -89,7 +88,10 @@ class ChatWebSocketClient(
         suppressCloseCallback = !notifyClosed
         reconnectJob?.cancel()
         reconnectJob = null
-        webSocket?.close(1000, "client closed")
+        webSocket?.let {
+            it.close(1000, "client closed")
+            it.cancel()
+        }
         webSocket = null
         setState(WsState.DISCONNECTED)
     }
@@ -130,7 +132,15 @@ class ChatWebSocketClient(
         apiKey?.let { payload.put("api_key", it) }
         apiEndpoint?.let { payload.put("api_endpoint", it) }
         model?.let { payload.put("model", it) }
-        return webSocket?.send(payload.toString()) ?: false
+        if (sentGenerationById[clientMessageId] == socketGeneration) return true
+        val sent = webSocket?.send(payload.toString()) ?: false
+        if (sent) {
+            sentGenerationById[clientMessageId] = socketGeneration
+            while (sentGenerationById.size > MAX_DEDUPE_IDS) {
+                sentGenerationById.remove(sentGenerationById.keys.first())
+            }
+        }
+        return sent
     }
 
     private fun openSocket(nextState: WsState) {
@@ -143,12 +153,12 @@ class ChatWebSocketClient(
         setState(nextState)
         val encodedToken = URLEncoder.encode(token, "UTF-8")
         // Derive WS URL from BASE_URL so it adapts to different server IPs
-        val wsBase = BuildConfig.BASE_URL
+        val wsBase = baseUrlProvider()
             .replace("https://", "wss://")
             .replace("http://", "ws://")
             .trimEnd('/')
-        val url = "$wsBase/ws/chat/$sessionId?token=$encodedToken"
-        Log.d(logTag, "ws connect path=/ws/chat/$sessionId hasToken=true queryToken=true authHeader=false")
+        val url = "$wsBase/api/v1/ws/chat/$sessionId?token=$encodedToken"
+        Timber.d("ws connect path=/api/v1/ws/chat/%s hasToken=true", sessionId)
         val request = Request.Builder().url(url).build()
         val generation = ++socketGeneration
         webSocket = okHttpClient.newWebSocket(request, SocketListener(generation))
@@ -164,14 +174,20 @@ class ChatWebSocketClient(
         reconnectJob = scope.launch {
             reconnectAttempts += 1
             setState(WsState.RECONNECTING)
-            delay(RECONNECT_DELAY_MS)
+            delay(reconnectDelayMs(reconnectAttempts))
             openSocket(WsState.RECONNECTING)
         }
     }
 
     private fun setState(value: WsState) {
         state = value
-        notifyListeners { it.onStateChanged(value) }
+        listeners.forEach { listener ->
+            try {
+                listener.onStateChanged(value)
+            } catch (e: Exception) {
+                Timber.w(e, "ws state listener callback failed")
+            }
+        }
     }
 
     private fun notifyListeners(callback: (ChatWebSocketListener) -> Unit) {
@@ -182,7 +198,7 @@ class ChatWebSocketClient(
                 try {
                     callback(listener)
                 } catch (e: Exception) {
-                    Log.w(logTag, "ws listener callback failed", e)
+                    Timber.w(e, "ws listener callback failed")
                 }
             }
         }
@@ -196,8 +212,7 @@ class ChatWebSocketClient(
             reconnectAttempts = 0
             connectionOpenedAtMs = System.currentTimeMillis()
             lastMessageAtMs = 0L
-            Log.d(
-                logTag,
+            Timber.d(
                 "ws opened sessionId=$sessionId httpCode=${response.code} protocol=${response.protocol}"
             )
             setState(WsState.CONNECTED)
@@ -207,7 +222,7 @@ class ChatWebSocketClient(
             if (!isCurrent()) return
             lastMessageAtMs = System.currentTimeMillis()
             val eventName = runCatching { JSONObject(text).optString("type", "unknown") }.getOrDefault("parse_error")
-            Log.d(logTag, "ws message received type=$eventName bytes=${text.length} sessionId=$sessionId")
+            Timber.d("ws message received type=%s bytes=%s sessionId=%s", eventName, text.length, sessionId)
             val event = ChatWsEvent.parse(text)
             if (event is ChatWsEvent.SessionCreated && event.sessionId > 0) {
                 sessionId = event.sessionId
@@ -222,8 +237,7 @@ class ChatWebSocketClient(
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
             if (!isCurrent()) return
             val wasManual = manuallyClosed
-            Log.d(
-                logTag,
+            Timber.d(
                 "ws closed code=$code reason=$reason manual=$wasManual lifetimeMs=${socketLifetimeMs()} sinceLastMessageMs=${sinceLastMessageMs()}"
             )
             setState(WsState.DISCONNECTED)
@@ -232,16 +246,18 @@ class ChatWebSocketClient(
                 return
             }
             notifyListeners { it.onClosed(wasManual) }
+            if (!wasManual) {
+                scheduleReconnect()
+            }
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
             if (!isCurrent()) return
-            Log.w(
-                logTag,
+            Timber.w(
+                t,
                 "ws failure type=${t.javaClass.name} message=${t.message} state=$state manual=$manuallyClosed " +
                     "sessionId=$sessionId attempts=$reconnectAttempts httpCode=${response?.code} " +
-                    "lifetimeMs=${socketLifetimeMs()} sinceLastMessageMs=${sinceLastMessageMs()}",
-                t
+                    "lifetimeMs=${socketLifetimeMs()} sinceLastMessageMs=${sinceLastMessageMs()}"
             )
             if (manuallyClosed) {
                 setState(WsState.DISCONNECTED)
@@ -250,6 +266,20 @@ class ChatWebSocketClient(
                     return
                 }
                 notifyListeners { it.onClosed(true) }
+                return
+            }
+            if (response?.code == 401) {
+                scope.launch {
+                    val refreshed = withContext(Dispatchers.IO) { tokenRefresher() }
+                    if (refreshed.isNullOrBlank()) {
+                        notifyListeners {
+                            it.onTransportError(ChatTransportError("AUTH_FAILED", "登录状态已失效，请重新登录"))
+                        }
+                        setState(WsState.DISCONNECTED)
+                    } else {
+                        scheduleReconnect()
+                    }
+                }
                 return
             }
             notifyListeners {
@@ -288,17 +318,28 @@ class ChatWebSocketClient(
         return lastMessageAtMs.takeIf { it > 0L }?.let { System.currentTimeMillis() - it } ?: -1L
     }
 
+    private fun reconnectDelayMs(attempt: Int): Long {
+        val range = reconnectDelayRange(attempt)
+        return Random.nextLong(range.first, range.last + 1)
+    }
+
     companion object {
-        @Volatile
-        private var shared: ChatWebSocketClient? = null
-
-        fun getInstance(scope: CoroutineScope, tokenProvider: () -> String?): ChatWebSocketClient {
-            return shared ?: synchronized(this) {
-                shared ?: ChatWebSocketClient(scope, tokenProvider).also { shared = it }
-            }
-        }
-
         private const val MAX_RECONNECT_ATTEMPTS = 10
-        private const val RECONNECT_DELAY_MS = 5_000L
+        private const val BASE_RECONNECT_DELAY_MS = 1_000L
+        private const val MAX_RECONNECT_DELAY_MS = 60_000L
+        private const val MAX_DEDUPE_IDS = 256
     }
 }
+
+internal fun reconnectDelayRange(attempt: Int): LongRange {
+    val cap = min(60_000L, 1_000L shl (attempt - 1).coerceIn(0, 6))
+    return (cap / 2)..cap
+}
+
+private fun defaultWebSocketHttpClient(): OkHttpClient = OkHttpClient.Builder()
+    .connectTimeout(30, TimeUnit.SECONDS)
+    .readTimeout(0, TimeUnit.MILLISECONDS)
+    .writeTimeout(30, TimeUnit.SECONDS)
+    .pingInterval(30, TimeUnit.SECONDS)
+    .retryOnConnectionFailure(true)
+    .build()

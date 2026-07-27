@@ -4,6 +4,7 @@ import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import dagger.hilt.android.lifecycle.HiltViewModel
 import com.aichat.app.data.model.UpdateCheckResponse
 import com.aichat.app.data.repository.TokenManager
 import com.aichat.app.data.repository.UpdateRepository
@@ -19,6 +20,7 @@ import okhttp3.MultipartBody
 import okhttp3.RequestBody.Companion.asRequestBody
 import java.io.File
 import com.aichat.app.BuildConfig
+import javax.inject.Inject
 
 data class ProfileUiState(
     val nickname: String = "",
@@ -76,13 +78,16 @@ data class FavoriteMessage(
     val content: String
 )
 
-class ProfileViewModel(application: Application) : AndroidViewModel(application) {
+@HiltViewModel
+class ProfileViewModel @Inject constructor(
+    application: Application,
+    private val userRepository: UserRepository,
+    private val updateRepository: UpdateRepository,
+    private val tokenManager: TokenManager,
+    private val apiKeyStore: ApiKeyStore,
+) : AndroidViewModel(application) {
 
-    private val userRepository = UserRepository()
-    private val updateRepository = UpdateRepository()
-    private val tokenManager = TokenManager(application)
     private val prefs = application.getSharedPreferences("chat_prefs", 0)
-    private val apiKeyStore = ApiKeyStore(application)
 
     private val _uiState = MutableStateFlow(ProfileUiState())
     val uiState: StateFlow<ProfileUiState> = _uiState.asStateFlow()

@@ -3,6 +3,7 @@ package com.aichat.app.viewmodel
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import dagger.hilt.android.lifecycle.HiltViewModel
 import com.aichat.app.data.chat.local.ChatApiConfig
 import com.aichat.app.data.chat.local.ChatPreferenceStore
 import com.aichat.app.data.model.ApiConfigRequest
@@ -17,6 +18,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import javax.inject.Inject
 
 data class ApiSettingsConfig(
     val provider: String = "zhipu",
@@ -55,9 +57,12 @@ data class ApiSettingsUiState(
             validatedFingerprint == fingerprint(draftConfig)
 }
 
-class ApiSettingsViewModel(application: Application) : AndroidViewModel(application) {
-    private val systemRepository = SystemRepository()
-    private val preferenceStore = ChatPreferenceStore(application)
+@HiltViewModel
+class ApiSettingsViewModel @Inject constructor(
+    application: Application,
+    private val systemRepository: SystemRepository,
+    private val preferenceStore: ChatPreferenceStore,
+) : AndroidViewModel(application) {
     private val initialConfig = preferenceStore.savedApiSettings().toSettingsConfig()
     private val _uiState = MutableStateFlow(
         ApiSettingsUiState(activeConfig = initialConfig, draftConfig = initialConfig)

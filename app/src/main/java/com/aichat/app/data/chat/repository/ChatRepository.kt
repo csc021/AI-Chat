@@ -15,20 +15,44 @@ import com.aichat.app.data.repository.BaseRepository
 import okhttp3.MultipartBody
 import retrofit2.Response
 
-class ChatRepository : BaseRepository() {
+interface IChatRepository {
     suspend fun sendMessage(
+        personaId: Int, message: String, sessionId: Int? = null,
+        clientMessageId: String? = null, personaMode: Boolean = true,
+        roleplayMode: Boolean = false, apiKey: String? = null,
+        provider: String? = null, apiEndpoint: String? = null,
+        model: String? = null, messageType: String = "text", mediaUrl: String? = null,
+    ): Result<QueuedChatResponse>
+    suspend fun getSessions(): Result<List<SessionBrief>>
+    suspend fun getChatJob(clientMessageId: String): Result<ChatJobStatusResponse>
+    suspend fun getSessionDetail(sessionId: Int): Result<SessionDetail>
+    suspend fun deleteSession(sessionId: Int): Result<Unit>
+    suspend fun getPendingReply(sessionId: Int, afterMessageId: Int? = null): Result<Map<String, Any>>
+    suspend fun uploadChatImage(filePart: MultipartBody.Part): Result<ImageUploadResponse>
+    suspend fun uploadChatAudio(filePart: MultipartBody.Part): Result<ImageUploadResponse>
+    suspend fun uploadChatVideo(filePart: MultipartBody.Part): Result<ImageUploadResponse>
+    suspend fun getVoiceOptions(): Result<List<VoiceOption>>
+    suspend fun acceptTransfer(messageId: Int): Result<TransferAcceptResponse>
+    suspend fun inputAssist(request: InputAssistRequest): Result<InputAssistResponse>
+    suspend fun getPendingMessages(): Result<List<ActiveMessageItem>>
+    suspend fun markMessageRead(messageId: Int): Result<Map<String, Any>>
+    suspend fun markAllMessagesRead(): Result<Map<String, Any>>
+}
+
+class ChatRepository : BaseRepository(), IChatRepository {
+    override suspend fun sendMessage(
         personaId: Int,
         message: String,
-        sessionId: Int? = null,
-        clientMessageId: String? = null,
-        personaMode: Boolean = true,
-        roleplayMode: Boolean = false,
-        apiKey: String? = null,
-        provider: String? = null,
-        apiEndpoint: String? = null,
-        model: String? = null,
-        messageType: String = "text",
-        mediaUrl: String? = null
+        sessionId: Int?,
+        clientMessageId: String?,
+        personaMode: Boolean,
+        roleplayMode: Boolean,
+        apiKey: String?,
+        provider: String?,
+        apiEndpoint: String?,
+        model: String?,
+        messageType: String,
+        mediaUrl: String?
     ): Result<QueuedChatResponse> {
         return apiCall {
             api.sendMessage(
@@ -50,17 +74,17 @@ class ChatRepository : BaseRepository() {
         }
     }
 
-    suspend fun getSessions(): Result<List<SessionBrief>> = apiCall { api.getSessions() }
+    override suspend fun getSessions(): Result<List<SessionBrief>> = apiCall { api.getSessions() }
 
-    suspend fun getChatJob(clientMessageId: String): Result<ChatJobStatusResponse> {
+    override suspend fun getChatJob(clientMessageId: String): Result<ChatJobStatusResponse> {
         return apiCall { api.getChatJob(clientMessageId) }
     }
 
-    suspend fun getSessionDetail(sessionId: Int): Result<SessionDetail> {
+    override suspend fun getSessionDetail(sessionId: Int): Result<SessionDetail> {
         return apiCall { api.getSessionDetail(sessionId) }
     }
 
-    suspend fun deleteSession(sessionId: Int): Result<Unit> {
+    override suspend fun deleteSession(sessionId: Int): Result<Unit> {
         return apiCall {
             val response = api.deleteSession(sessionId)
             if (response.isSuccessful) Response.success(Unit)
@@ -68,43 +92,43 @@ class ChatRepository : BaseRepository() {
         }
     }
 
-    suspend fun getPendingReply(sessionId: Int, afterMessageId: Int? = null): Result<Map<String, Any>> {
+    override suspend fun getPendingReply(sessionId: Int, afterMessageId: Int?): Result<Map<String, Any>> {
         return apiCall { api.getPendingReply(sessionId, afterMessageId) }
     }
 
-    suspend fun uploadChatImage(filePart: MultipartBody.Part): Result<ImageUploadResponse> {
+    override suspend fun uploadChatImage(filePart: MultipartBody.Part): Result<ImageUploadResponse> {
         return apiCall { api.uploadChatImage(filePart) }
     }
 
-    suspend fun uploadChatAudio(filePart: MultipartBody.Part): Result<ImageUploadResponse> {
+    override suspend fun uploadChatAudio(filePart: MultipartBody.Part): Result<ImageUploadResponse> {
         return apiCall { api.uploadChatAudio(filePart) }
     }
 
-    suspend fun uploadChatVideo(filePart: MultipartBody.Part): Result<ImageUploadResponse> {
+    override suspend fun uploadChatVideo(filePart: MultipartBody.Part): Result<ImageUploadResponse> {
         return apiCall { api.uploadChatVideo(filePart) }
     }
 
-    suspend fun getVoiceOptions(): Result<List<VoiceOption>> {
+    override suspend fun getVoiceOptions(): Result<List<VoiceOption>> {
         return apiCall { api.getVoiceOptions() }
     }
 
-    suspend fun acceptTransfer(messageId: Int): Result<TransferAcceptResponse> {
+    override suspend fun acceptTransfer(messageId: Int): Result<TransferAcceptResponse> {
         return apiCall { api.acceptTransfer(messageId) }
     }
 
-    suspend fun inputAssist(request: InputAssistRequest): Result<InputAssistResponse> {
+    override suspend fun inputAssist(request: InputAssistRequest): Result<InputAssistResponse> {
         return apiCall { api.inputAssist(request) }
     }
 
-    suspend fun getPendingMessages(): Result<List<ActiveMessageItem>> {
+    override suspend fun getPendingMessages(): Result<List<ActiveMessageItem>> {
         return apiCall { api.getPendingMessages() }
     }
 
-    suspend fun markMessageRead(messageId: Int): Result<Map<String, Any>> {
+    override suspend fun markMessageRead(messageId: Int): Result<Map<String, Any>> {
         return apiCall { api.markMessageRead(messageId) }
     }
 
-    suspend fun markAllMessagesRead(): Result<Map<String, Any>> {
+    override suspend fun markAllMessagesRead(): Result<Map<String, Any>> {
         return apiCall { api.markAllMessagesRead() }
     }
 }

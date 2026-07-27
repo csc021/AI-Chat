@@ -5,20 +5,20 @@ import com.aichat.app.data.model.MemoryEventRequest
 import com.aichat.app.data.model.MemoryEventUpdateRequest
 import retrofit2.Response
 
-class MemoryRepository : BaseRepository() {
-    suspend fun getMemoryEvents(personaId: Int): Result<List<MemoryEvent>> {
+class MemoryRepository : BaseRepository(), IMemoryRepository {
+    override suspend fun getMemoryEvents(personaId: Int): Result<List<MemoryEvent>> {
         return apiCall { api.getMemoryEvents(personaId) }
     }
 
-    suspend fun createMemoryEvent(personaId: Int, request: MemoryEventRequest): Result<MemoryEvent> {
+    override suspend fun createMemoryEvent(personaId: Int, request: MemoryEventRequest): Result<MemoryEvent> {
         return apiCall { api.createMemoryEvent(personaId, request) }
     }
 
-    suspend fun updateMemoryEvent(eventId: Int, request: MemoryEventUpdateRequest): Result<MemoryEvent> {
+    override suspend fun updateMemoryEvent(eventId: Int, request: MemoryEventUpdateRequest): Result<MemoryEvent> {
         return apiCall { api.updateMemoryEvent(eventId, request) }
     }
 
-    suspend fun deleteMemoryEvent(eventId: Int): Result<Unit> {
+    override suspend fun deleteMemoryEvent(eventId: Int): Result<Unit> {
         return apiCall {
             val response = api.deleteMemoryEvent(eventId)
             if (response.isSuccessful) Response.success(Unit)
