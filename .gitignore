@@ -1,5 +1,9 @@
 # 环境变量（含密钥，严禁提交）
+# 注意: .env.* 覆盖 .env.local / .env.backup-* 等所有派生文件，
+#       仅放行模板 .env.example。
 .env
+.env.*
+!.env.example
 
 # IDE
 .idea/
