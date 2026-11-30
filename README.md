@@ -131,11 +131,3 @@ cd AI-Chat-Android
 4. **保持出站限制开启**：`ALLOW_INSECURE_CUSTOM_API_ENDPOINTS=false`、`ALLOW_PRIVATE_CUSTOM_API_ENDPOINTS=false`，防止自定义模型端点被用于 SSRF。
 5. **客户端 release 必须 HTTPS**：构建脚本会强制校验，且 release 下 `usesCleartextTraffic` 为 `false`。
 6. 若历史提交中曾误提交凭证，**轮换密钥是唯一有效修复**——改写历史无法撤回已被抓取的内容。
-
----
-
-## 许可
-
-Copyright © 本软件开发者。保留所有权利。
-
-本软件及其相关技术（包括但不限于源代码、UI 设计、图标、Logo、算法模型选择与参数配置方案、Prompt 提示词工程设计等）的知识产权归开发者所有，受《中华人民共和国著作权法》等相关法律保护。未经书面许可，不得复制、修改、传播、反向工程、出售或用于任何商业目的。
